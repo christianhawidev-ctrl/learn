@@ -8,8 +8,22 @@ const $$ = (s, root = document) => [...root.querySelectorAll(s)];
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const today = () => new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
 const DAY = ['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'];
-const ROLE_LABELS = {school_admin:'School Administrator',principal:'Principal',deputy_welfare:'Deputy — Student Welfare',deputy_academics_discipline:'Deputy — Academics & Discipline',head_of_studies:'Head of Studies',head_of_subject:'Head of Subject',head_of_department:'Head of Department',class_teacher:'Class Teacher',subject_teacher:'Subject Teacher',teacher:'Teacher',staff:'Staff',student:'Student'};
+const ROLE_LABELS = {school_admin:'School Administrator',principal:'Principal',deputy_principal:'Deputy Principal',deputy_welfare:'Deputy — Student Welfare',deputy_academics_discipline:'Deputy — Academics & Discipline',head_of_studies:'Head of Studies',head_of_subject:'Head of Subject',head_of_department:'Head of Department',class_teacher:'Class Teacher',subject_teacher:'Subject Teacher',teacher:'Teacher',staff:'Staff',custom_admin:'Custom Administrator',custom:'Custom Position',student:'Student',parent:'Parent / Guardian',guardian:'Parent / Guardian'};
 const state = {token:localStorage.getItem('school_hub_token') || '',data:null,page:'dashboard',selectedAssignment:null,selectedGroup:null,attendanceClass:'',attendanceDay:today()};
+
+function updateConnectivity() {
+  let banner = document.getElementById('connectivity-status');
+  if (!banner) { banner = document.createElement('div'); banner.id = 'connectivity-status'; banner.setAttribute('role','status'); document.body.prepend(banner); }
+  const online = navigator.onLine;
+  banner.className = 'notice ' + (online ? 'success' : 'error');
+  banner.style.cssText = 'position:fixed;left:12px;right:12px;bottom:12px;z-index:300;margin:0;text-align:center;box-shadow:0 8px 30px rgba(16,24,40,.18)';
+  banner.textContent = online ? 'Online · school records synchronize with the server' : 'Offline · private records are not cached. Changes are not saved until you reconnect.';
+  banner.style.display = online ? 'none' : 'block';
+}
+window.addEventListener('online', updateConnectivity); window.addEventListener('offline', updateConnectivity); updateConnectivity();
+if ('serviceWorker' in navigator && (location.protocol === 'https:' || ['localhost','127.0.0.1'].includes(location.hostname))) {
+  window.addEventListener('load', () => navigator.serviceWorker.register('/school-hub-sw.js', {scope:'/school-hub/'}).catch(() => {}));
+}
 
 function toast(message, kind = '') {
   const el = document.createElement('div');
@@ -26,7 +40,7 @@ function fmt(value, withTime = false) {
 }
 function badge(text, kind = '') { return `<span class="badge ${kind}">${esc(text)}</span>`; }
 function statusBadge(status) {
-  const map = {present:['Present','green'],joined:['Joined','green'],accepted:['Accepted','green'],graded:['Graded','green'],active:['Active','green'],pending:['Pending','amber'],late:['Late','amber'],invited:['Invited','blue'],submitted:['Submitted','blue'],draft:['Draft','blue'],published:['Published','green'],archived:['Archived',''],absent:['Absent','red'],declined:['Declined','red'],inactive:['Inactive','red']};
+  const map = {present:['Present','green'],joined:['Joined','green'],accepted:['Accepted','green'],graded:['Graded','green'],active:['Active','green'],pending:['Pending','amber'],late:['Late','amber'],invited:['Invited','blue'],submitted:['Submitted','blue'],draft:['Draft','blue'],published:['Published','green'],unpublished:['Unpublished',''],archived:['Archived',''],absent:['Absent','red'],declined:['Declined','red'],inactive:['Inactive','red'],late_submitted:['Late submission','amber'],reconciliation_required:['Reconciliation required','amber'],paid:['Paid','green'],partial:['Partially paid','amber'],requested:['Requested','blue'],issued:['Issued','blue']};
   const x = map[status] || [status, '']; return badge(x[0], x[1]);
 }
 function empty(text) { return `<div class="empty">${esc(text)}</div>`; }
@@ -40,8 +54,9 @@ function classOptions(selected = '', includeBlank = false) {
   const classes = state.data?.classes || [];
   return `${includeBlank ? '<option value="">No class</option>' : ''}${classes.map(c => `<option value="${c.id}" ${String(c.id) === String(selected) ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}`;
 }
+const staffOnly = (user) => !['student','parent','guardian'].includes(user.role);
 function staffOptions(selected = '', includeBlank = false) {
-  const staff = state.data?.staff || [];
+  const staff = (state.data?.staff || []).filter(staffOnly);
   return `${includeBlank ? '<option value="">No teacher</option>' : ''}${staff.map(u => `<option value="${u.id}" ${String(u.id) === String(selected) ? 'selected' : ''}>${esc(u.full_name)} · ${esc(u.role_label || ROLE_LABELS[u.role])}</option>`).join('')}`;
 }
 function studentOptions(selected = '', includeBlank = false) {
@@ -58,7 +73,9 @@ async function api(path, options = {}) {
   const method = options.method || 'GET';
   const headers = {'Content-Type':'application/json'};
   if (state.token) { headers.Authorization = `Bearer ${state.token}`; headers['X-Auth-Token'] = state.token; }
-  const response = await fetch(API + path, {method, headers, body:options.body !== undefined ? JSON.stringify(options.body) : undefined});
+  let response;
+  try { response = await fetch(API + path, {method, headers, body:options.body !== undefined ? JSON.stringify(options.body) : undefined}); }
+  catch { throw new Error('You are offline or the server is unreachable. This change was not saved; reconnect and try again.'); }
   let data = null;
   try { data = await response.json(); } catch { data = null; }
   if (response.status === 401 && !['/login','/register-school'].includes(path)) {
@@ -78,7 +95,19 @@ async function logout() {
   state.token = ''; localStorage.removeItem('school_hub_token'); state.data = null; renderAuth();
 }
 
+function renderRecovery(token) {
+  state.data = null;
+  app.innerHTML = `<div class="auth-page"><div class="auth-wrap" style="max-width:520px"><section class="auth-card"><h2>Choose a new password</h2><p class="muted">This recovery link is single-use and expires after one hour.</p><form id="recovery-form"><label class="field"><span>New password</span><input name="new_password" type="password" required minlength="8" autocomplete="new-password"></label><div class="form-error" id="recovery-error"></div><button class="btn primary block" type="submit">Reset password and revoke old sessions</button></form><a href="/school-hub">Back to sign in</a></section></div></div>`;
+  $('#recovery-form').onsubmit = async event => {
+    event.preventDefault(); const error = $('#recovery-error'); error.textContent = '';
+    try { await api('/password-recovery/reset', {method:'POST',body:{token,new_password:new FormData(event.target).get('new_password')}}); history.replaceState(null,'',location.pathname); renderAuth('Password reset. Sign in with your new password.'); }
+    catch (err) { error.textContent = err.message; }
+  };
+}
+
 function renderAuth(message = '') {
+  const recovery = location.hash.match(/^#recover=(.+)$/);
+  if (recovery) return renderRecovery(decodeURIComponent(recovery[1]));
   state.data = null;
   app.innerHTML = `<div class="auth-page"><div class="auth-wrap">
     <div class="auth-brand"><div class="brand-mark">S</div><div><h1>School Hub</h1><p>Learning, attendance and school life — together</p></div></div>
@@ -91,6 +120,7 @@ function renderAuth(message = '') {
           <div class="form-error" id="login-error">${esc(message)}</div>
           <button class="btn primary block" type="submit">Sign in to School Hub</button>
         </form>
+        <button type="button" class="link-btn" id="forgot-password" style="margin-top:12px">Forgot password?</button>
       </section>
       <section class="auth-card"><h2>Register a school</h2><p class="muted">Create a private school space and its first administrator.</p>
         <form id="register-form">
@@ -116,6 +146,10 @@ function renderAuth(message = '') {
     try { const result = await api('/register-school', {method:'POST',body:Object.fromEntries(f)}); saveSession(result); }
     catch (err) { error.textContent = err.message; }
   };
+  $('#forgot-password').onclick = () => openForm('Recover your password', [
+    {name:'school_slug',label:'School address / slug',required:true},
+    {name:'username',label:'Username',required:true},
+  ], async values => api('/password-recovery/request', {method:'POST',body:values}));
 }
 
 function closeModal() { modalRoot.innerHTML = ''; }
@@ -129,6 +163,7 @@ function fieldHtml(f) {
   if (f.type === 'textarea') control = `<textarea ${common} placeholder="${esc(f.placeholder || '')}">${esc(value)}</textarea>`;
   else if (f.type === 'select' || f.type === 'multi') control = `<select ${common} ${f.type === 'multi' ? 'multiple' : ''}>${(f.options || []).map(o => { const ov = typeof o === 'object' ? o.value : o; const ol = typeof o === 'object' ? o.label : o; const selected = f.type === 'multi' ? (value || []).map(String).includes(String(ov)) : String(value) === String(ov); return `<option value="${esc(ov)}" ${selected ? 'selected' : ''}>${esc(ol)}</option>`; }).join('')}</select>`;
   else if (f.type === 'checkbox') control = `<label class="check-field"><input type="checkbox" name="${esc(f.name)}" ${value ? 'checked' : ''}> ${esc(f.label || '')}</label>`;
+  else if (f.type === 'file') control = `<input ${common} type="file" accept=".pdf,.txt,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.jpg,.jpeg,.png,.gif,.webp,.mp4,.mov,.mp3,.wav,.zip">`;
   else control = `<input ${common} type="${esc(f.type || 'text')}" value="${esc(value)}" placeholder="${esc(f.placeholder || '')}" ${f.min !== undefined ? `min="${esc(f.min)}"` : ''} ${f.max !== undefined ? `max="${esc(f.max)}"` : ''}>`;
   if (f.type === 'checkbox') return control;
   return `<label class="field"><span>${esc(f.label)}${f.required ? ' *' : ''}</span>${control}${f.help ? `<small>${esc(f.help)}</small>` : ''}</label>`;
@@ -150,19 +185,23 @@ function openForm(title, fields, onSubmit, wide = false) {
           if (file) { values.file_base64 = await readFile(file); values.file_name = file.name; values.content_type = file.type || 'application/octet-stream'; }
         } else values[f.name] = new FormData(form).get(f.name) || '';
       }
-      await onSubmit(values);
-      closeModal(); toast('Saved successfully', 'success'); await load();
+      const result = await onSubmit(values);
+      closeModal(); toast(result?.message || 'Request saved or submitted. Check the displayed status.', 'success'); await load();
     } catch (err) { error.textContent = err.message; }
   };
 }
 
 function navItems() {
-  const p = state.data.permissions;
-  const items = [['dashboard','Dashboard','⌂'],['timetable','Timetable','▦'],['classes','Classes','▤'],['assignments','Assignments','✓'],['announcements','Announcements','◉'],['assemblies','Assemblies','★'],['requests','Requests','↗']];
+  const p = state.data.permissions, parent = ['parent','guardian'].includes(state.data.me.role);
+  const items = [['dashboard','Dashboard','⌂'],['timetable','Timetable','▦'],['classes','Classes','▤'],['assignments','Assignments','✓'],['announcements','Announcements','◉'],['assemblies','Assemblies','★'],['exams','Exams & results','∑'],['report-cards','Report cards','▤']];
+  if (!parent) items.push(['requests','Requests','↗']);
   if (p.is_staff) items.push(['groups','Teacher groups','◌'],['attendance','Attendance','✓']);
-  if (p.manage_users) items.push(['people','People & positions','♟']);
+  if (p.manage_users) items.push(['people','People & positions','♟'],['parents','Parent links','♧']);
+  if (parent) items.push(['parents','My children','♧']);
+  if (p.manage_settings) items.push(['settings','School settings','⚙']);
+  if (p.manage_finance || !p.is_staff) items.push(['finance','Finance','₹']);
   if (p.manage_aurascan) items.push(['aurascan','AuraScan sync','⟳']);
-  if (p.manage_school) items.push(['audit','Audit log','≡']);
+  if (p.manage_reports) items.push(['audit','Audit log','≡']);
   return items;
 }
 function renderShell() {
@@ -176,14 +215,18 @@ function renderShell() {
 function navigate(page) { state.page = page; if (location.hash.slice(1) !== page) location.hash = page; else renderPage(); }
 function renderPage() {
   if (!state.data) return;
-  const renderers = {dashboard:renderDashboard,timetable:renderTimetable,classes:renderClasses,people:renderPeople,assignments:renderAssignments,'assignment-detail':renderAssignmentDetail,announcements:renderAnnouncements,assemblies:renderAssemblies,groups:renderGroups,'group-detail':renderGroupDetail,requests:renderRequests,attendance:renderAttendance,aurascan:renderAurascan,audit:renderAudit};
+  const renderers = {dashboard:renderDashboard,timetable:renderTimetable,classes:renderClasses,people:renderPeople,parents:renderParents,settings:renderSettings,assignments:renderAssignments,'assignment-detail':renderAssignmentDetail,exams:renderExams,'report-cards':renderReportCards,finance:renderFinance,announcements:renderAnnouncements,assemblies:renderAssemblies,groups:renderGroups,'group-detail':renderGroupDetail,requests:renderRequests,attendance:renderAttendance,aurascan:renderAurascan,audit:renderAudit};
   const fn = renderers[state.page] || renderDashboard;
   $('#content').innerHTML = fn();
   $$('.nav-button').forEach(b => b.classList.toggle('active', b.dataset.page === state.page || (state.page === 'assignment-detail' && b.dataset.page === 'assignments') || (state.page === 'group-detail' && b.dataset.page === 'groups')));
 }
 async function load() {
   if (!state.token) return renderAuth();
-  try { state.data = await api('/bootstrap'); if (location.hash.slice(1)) state.page = location.hash.slice(1); renderShell(); }
+  try {
+    state.data = await api('/bootstrap');
+    if (state.data.permissions.manage_finance || !state.data.permissions.is_staff) state.data.finance = await api('/finance/overview');
+    if (location.hash.slice(1)) state.page = location.hash.slice(1); renderShell();
+  }
   catch (err) { toast(err.message, 'error'); if (!state.data) renderAuth(err.message); }
 }
 
@@ -194,8 +237,9 @@ function renderDashboard() {
   const entries = d.timetable?.entries || [];
   const next = entries.slice(0, 5);
   const announcements = d.announcements.slice(0, 5);
-  return pageHead(`Welcome, ${me.full_name}`, `${d.school.name} · ${me.role_label || ROLE_LABELS[me.role]}`, `<button class="btn primary" data-action="new-request">Request a meeting</button>`) +
-    `<div class="stats">${stat('Classes',d.classes.length,'Available to you')}${stat('Students',d.students.length,d.permissions.is_staff ? 'In your school' : 'Your account')}${stat('Pending requests',pending,'Waiting for you')}${stat('Unread updates',unread,'Notifications')}</div>
+  const parent = ['parent','guardian'].includes(me.role);
+  return pageHead(`Welcome, ${me.full_name}`, `${d.school.name} · ${me.role_label || ROLE_LABELS[me.role]}`, parent ? '' : `<button class="btn primary" data-action="new-request">Request a meeting</button>`) +
+    `<div class="stats">${stat('Classes',d.classes.length,'Available to you')}${stat(parent ? 'Linked children' : 'Students',d.students.length,d.permissions.is_staff ? 'In your school' : parent ? 'Only your linked children' : 'Your account')}${stat('Pending requests',pending,'Waiting for you')}${stat('Unread updates',unread,'Notifications')}</div>
     <div class="grid two"><section class="card"><h2>Next lessons</h2>${next.length ? `<div class="list">${next.map(e => `<div class="list-item"><h3>${esc(e.subject)} · ${esc(e.class_name)}</h3><p class="muted">${DAY[e.weekday]} · ${esc(e.start)}–${esc(e.end)} · ${esc(e.teacher_name || 'Teacher')}</p>${e.room ? `<span class="badge">${esc(e.room)}</span>` : ''}</div>`).join('')}</div>` : empty('No published lessons yet.')}</section>
     <section class="card"><h2>Recent announcements</h2>${announcements.length ? `<div class="list">${announcements.map(a => `<div class="list-item"><h3>${esc(a.title)}</h3><p>${esc(a.body)}</p><span class="meta">${esc(a.author_name)} · ${fmt(a.created_at)}</span></div>`).join('')}</div>` : empty('No announcements for you yet.')}</section></div>
     <section class="card" style="margin-top:16px"><h2>Notifications ${unread ? badge(unread + ' unread','blue') : ''}</h2>${d.notifications.length ? d.notifications.map(n => `<div class="notification ${n.read_at ? '' : 'unread'}"><div><b>${esc(n.title)}</b><div class="small muted">${esc(n.body)} · ${fmt(n.created_at,true)}</div></div>${n.read_at ? '' : `<button class="btn small" data-action="read-notification" data-id="${n.id}">Mark read</button>`}</div>`).join('') : empty('You are all caught up.')}${unread ? `<div class="form-actions"><button class="btn small" data-action="read-all-notifications">Mark all read</button></div>` : ''}</section>`;
@@ -205,7 +249,7 @@ function renderTimetable() {
   const d = state.data, p = d.permissions, t = d.timetable;
   let html = pageHead('Timetable','Published lessons and class allocations',p.manage_timetable ? `<button class="btn primary" data-action="new-timetable">+ New timetable</button>` : '');
   if (t) {
-    html += `<section class="card"><h2>${esc(t.name)} ${statusBadge('published')}</h2><p class="muted small">Published ${fmt(t.published_at,true)}</p>${table(['Day','Time','Class','Subject','Teacher','Room'],t.entries.map(e => [DAY[e.weekday],`${esc(e.start)}–${esc(e.end)}`,esc(e.class_name),esc(e.subject),esc(e.teacher_name),esc(e.room || '—')]))}</section>`;
+    html += `<section class="card"><h2>${esc(t.name)} ${statusBadge('published')}</h2><p class="muted small">Published ${fmt(t.published_at,true)}</p>${table(['Day','Time','Class','Subject','Teacher','Room',''],t.entries.map(e => [DAY[e.weekday],`${esc(e.start)}–${esc(e.end)}`,esc(e.class_name),esc(e.subject),esc(e.teacher_name),esc(e.room || '—'),p.manage_timetable ? `<button class="btn small" data-action="substitute-teacher" data-timetable="${t.id}" data-entry="${e.id}">Substitute</button>` : '']))}${p.manage_timetable ? `<button class="btn small danger" data-action="unpublish-timetable" data-id="${t.id}" style="margin-top:12px">Unpublish</button>` : ''}</section>`;
   } else html += empty('No timetable has been published yet.');
   if (p.manage_timetable) {
     html += `<section class="card" style="margin-top:16px"><h2>Timetable versions</h2><p class="muted small">Publishing a new version updates teacher allocations and class-teacher assignments.</p><div class="list">${d.timetables.map(x => `<div class="list-item"><div class="meta">${statusBadge(x.status)}<span>${esc(x.name)}</span><span>${x.entries.length} lessons</span></div><div class="actions">${x.status === 'draft' ? `<button class="btn small" data-action="edit-timetable" data-id="${x.id}">Edit</button><button class="btn small primary" data-action="publish-timetable" data-id="${x.id}">Publish</button><button class="btn small danger" data-action="delete-timetable" data-id="${x.id}">Delete</button>` : ''}</div></div>`).join('') || empty('No timetable drafts yet.')}</div></section>`;
@@ -215,8 +259,8 @@ function renderTimetable() {
 
 function renderClasses() {
   const d = state.data, p = d.permissions;
-  const actions = `${p.manage_users ? '<button class="btn" data-action="new-class">+ New class</button>' : ''}${p.is_staff ? '<button class="btn primary" data-action="new-student">Register student</button>' : ''}`;
-  return pageHead('Classes & enrolment','Classes, class teachers and student registration',actions) + table(['Class','Class teacher','Students','Subjects','Actions'],d.classes.map(c => [esc(c.name),esc(c.class_teacher_name || 'Not assigned'),String(c.student_count),esc(c.subjects.join(', ') || '—'),`<div class="actions">${p.manage_users ? `<button class="btn small" data-action="edit-class" data-id="${c.id}">Edit</button><button class="btn small" data-action="assign-teacher" data-id="${c.id}">Assign teacher</button>` : ''}${p.is_staff ? `<button class="btn small" data-action="enroll-student" data-id="${c.id}">Enrol student</button>` : ''}</div>`]) || empty('No classes available.'));
+  const actions = `${p.can_manage_class_admin ? '<button class="btn" data-action="new-class">+ New class</button>' : ''}${p.can_enroll_students ? '<button class="btn primary" data-action="new-student">Register student</button>' : ''}`;
+  return pageHead('Classes & enrolment','Classes, class teachers and student registration',actions) + table(['Class','Class teacher','Students','Subjects','Actions'],d.classes.map(c => [esc(c.name),esc(c.class_teacher_name || 'Not assigned'),String(c.student_count),esc(c.subjects.join(', ') || '—'),`<div class="actions">${p.can_manage_class_admin ? `<button class="btn small" data-action="edit-class" data-id="${c.id}">Edit</button><button class="btn small" data-action="assign-teacher" data-id="${c.id}">Assign teacher</button>` : ''}${p.can_enroll_students ? `<button class="btn small" data-action="enroll-student" data-id="${c.id}">Enrol student</button>` : ''}</div>`]) || empty('No classes available.'));
 }
 
 function renderPeople() {
@@ -228,17 +272,19 @@ function renderPeople() {
 
 function renderAssignments() {
   const d = state.data;
-  return pageHead('Assignments','Work sent to classes and submissions received',d.permissions.is_staff ? `<button class="btn primary" data-action="new-assignment">+ New assignment</button>` : '') + (d.assignments.length ? `<div class="list">${d.assignments.map(a => `<div class="list-item"><div class="meta">${badge(a.class_name,'blue')}${badge(a.subject)}${a.due_date ? `<span>Due ${fmt(a.due_date)}</span>` : ''}</div><h3 style="margin-top:8px">${esc(a.title)}</h3><p class="muted">${esc(a.description || 'No description')}</p><div class="meta"><span>By ${esc(a.teacher_name)}</span><span>${a.submission_count} submissions</span><span>${a.max_points} points</span></div><div class="actions"><button class="btn small primary" data-action="open-assignment" data-id="${a.id}">Open assignment</button></div></div>`).join('')}</div>` : empty('No assignments yet.'));
+  return pageHead('Assignments','Work sent to classes and submissions received',d.permissions.manage_classes ? `<button class="btn primary" data-action="new-assignment">+ New assignment</button>` : '') + (d.assignments.length ? `<div class="list">${d.assignments.map(a => `<div class="list-item"><div class="meta">${badge(a.class_name,'blue')}${badge(a.subject)}${a.due_date ? `<span>Due ${fmt(a.due_date)}</span>` : ''}</div><h3 style="margin-top:8px">${esc(a.title)}</h3><p class="muted">${esc(a.description || 'No description')}</p><div class="meta"><span>By ${esc(a.teacher_name)}</span><span>${a.submission_count} submissions</span><span>${a.max_points} points</span></div><div class="actions"><button class="btn small primary" data-action="open-assignment" data-id="${a.id}">Open assignment</button></div></div>`).join('')}</div>` : empty('No assignments yet.'));
 }
 function renderAssignmentDetail() {
   const d = state.data, a = d.assignments.find(x => x.id === Number(state.selectedAssignment));
   if (!a) return pageHead('Assignment not found','') + `<button class="btn back-button" data-action="back-assignments">← Back to assignments</button>`;
   const own = d.submissions.find(s => s.assignment_id === a.id && s.student_id === d.me.id);
   const subs = d.submissions.filter(s => s.assignment_id === a.id);
-  let html = `<button class="btn small back-button" data-action="back-assignments">← Back to assignments</button>` + pageHead(a.title,`${a.class_name} · ${a.subject} · ${a.max_points} points`,d.permissions.is_staff ? `<button class="btn" data-action="new-assignment">+ New assignment</button>` : '');
+  let html = `<button class="btn small back-button" data-action="back-assignments">← Back to assignments</button>` + pageHead(a.title,`${a.class_name} · ${a.subject} · ${a.max_points} points`,d.permissions.manage_classes ? `<button class="btn" data-action="new-assignment">+ New assignment</button>` : '');
   html += `<section class="card"><h2>Assignment</h2><p>${esc(a.description || 'No description')}</p><div class="meta muted">Due ${fmt(a.due_date)} · Sent by ${esc(a.teacher_name)}</div></section>`;
   if (d.me.role === 'student') {
     html += `<section class="card" style="margin-top:16px"><h2>Your submission</h2>${own ? `<p>${esc(own.content || 'Attached project')}</p><div class="meta">${statusBadge(own.status)} ${own.grade !== null ? `<b>Grade: ${own.grade} / ${own.max_points}</b>` : ''}</div>${own.feedback ? `<p class="notice">Feedback: ${esc(own.feedback)}</p>` : ''}${own.has_file ? `<button class="btn small" data-action="download-file" data-id="${own.id}">Download attached file</button>` : ''}<div class="form-actions"><button class="btn primary" data-action="submit-work" data-id="${a.id}">${own ? 'Resubmit work' : 'Submit work'}</button></div>` : `<p class="muted">You have not submitted this assignment yet.</p><button class="btn primary" data-action="submit-work" data-id="${a.id}">Submit work</button>`}</section>`;
+  } else if (['parent','guardian'].includes(d.me.role)) {
+    html += `<section class="card" style="margin-top:16px"><h2>Linked children’s submissions (${subs.length})</h2>${subs.length ? `<div class="list">${subs.map(s => `<div class="list-item"><div class="meta"><b>${esc(s.student_name)}</b>${statusBadge(s.status)}<span>${fmt(s.submitted_at,true)}</span></div><p style="margin-top:8px">${esc(s.content || 'Attached project')}</p>${s.has_file ? `<button class="btn small" data-action="download-file" data-id="${s.id}">Download file</button>` : ''}${s.grade !== null ? `<p class="notice success"><b>${s.grade} / ${s.max_points}</b> · ${esc(s.feedback || 'No feedback')}</p>` : ''}</div>`).join('')}</div>` : empty('No linked-child submissions yet.')}</section>`;
   } else {
     html += `<section class="card" style="margin-top:16px"><h2>Submissions (${subs.length})</h2>${subs.length ? `<div class="list">${subs.map(s => `<div class="list-item"><div class="meta"><b>${esc(s.student_name)}</b>${statusBadge(s.status)}<span>${fmt(s.submitted_at,true)}</span></div><p style="margin-top:8px">${esc(s.content || 'Attached project')}</p>${s.has_file ? `<button class="btn small" data-action="download-file" data-id="${s.id}">Download file</button>` : ''}${s.grade !== null ? `<p class="notice success"><b>${s.grade} / ${s.max_points}</b> · ${esc(s.feedback || 'No feedback')}</p>` : `<div class="form-actions"><button class="btn small primary" data-action="grade-submission" data-id="${s.id}">Mark & return result</button></div>`}</div>`).join('')}</div>` : empty('No students have submitted yet.')}</section>`;
   }
@@ -247,7 +293,7 @@ function renderAssignmentDetail() {
 
 function renderAnnouncements() {
   const d = state.data;
-  return pageHead('Announcements','School, staff, student and class notices',d.permissions.is_staff ? `<button class="btn primary" data-action="new-announcement">+ New announcement</button>` : '') + (d.announcements.length ? `<div class="list">${d.announcements.map(a => `<div class="list-item"><div class="meta">${badge(a.audience === 'class' ? 'Class: ' + a.class_name : a.audience,'blue')}<span>${esc(a.author_name)} · ${fmt(a.created_at,true)}</span></div><h3 style="margin-top:8px">${esc(a.title)}</h3><p>${esc(a.body)}</p>${a.author_id === d.me.id || d.permissions.manage_school ? `<div class="actions"><button class="btn small danger" data-action="delete-announcement" data-id="${a.id}">Delete</button></div>` : ''}</div>`).join('')}</div>` : empty('No announcements for you.'));
+  return pageHead('Announcements','School, staff, student and class notices',(d.permissions.is_leadership || d.permissions.manage_classes) ? `<button class="btn primary" data-action="new-announcement">+ New announcement</button>` : '') + (d.announcements.length ? `<div class="list">${d.announcements.map(a => `<div class="list-item"><div class="meta">${badge(a.audience === 'class' ? 'Class: ' + a.class_name : a.audience,'blue')}<span>${esc(a.author_name)} · ${fmt(a.created_at,true)}</span></div><h3 style="margin-top:8px">${esc(a.title)}</h3><p>${esc(a.body)}</p>${a.author_id === d.me.id || d.permissions.can_manage_all ? `<div class="actions"><button class="btn small danger" data-action="delete-announcement" data-id="${a.id}">Delete</button></div>` : ''}</div>`).join('')}</div>` : empty('No announcements for you.'));
 }
 function renderAssemblies() {
   const d = state.data;
@@ -268,11 +314,12 @@ function renderRequests() {
     const incoming = r.recipient_id === me.id;
     return `<div class="list-item request-card ${esc(r.status)}"><div class="meta">${badge(incoming ? 'Incoming' : 'Outgoing','blue')}${badge(r.kind.replaceAll('_',' '))}${badge(r.mode)}</div><h3 style="margin-top:8px">${esc(incoming ? r.sender_name : r.recipient_name)}</h3><p>${esc(r.reason || 'No reason provided')}</p><div class="meta"><span>${fmt(r.created_at,true)}</span>${statusBadge(r.status)}</div><div class="actions">${incoming && r.status === 'pending' ? `<button class="btn small primary" data-action="respond-request" data-id="${r.id}" data-status="accepted">Accept</button><button class="btn small danger" data-action="respond-request" data-id="${r.id}" data-status="declined">Decline</button>` : ''}${r.meeting_url ? `<a class="btn small primary" href="${esc(r.meeting_url)}">Open online room</a>` : ''}</div></div>`;
   });
-  return pageHead('Calls & meeting requests','Requests show who contacted you and whether they are accepted',`<button class="btn primary" data-action="new-request">+ New request</button>`) + (rows.length ? `<div class="list">${rows.join('')}</div>` : empty('No meeting requests yet.'));
+  const canRequest = !['parent','guardian'].includes(me.role);
+  return pageHead('Calls & meeting requests','Requests show who contacted you and whether they are accepted',canRequest ? `<button class="btn primary" data-action="new-request">+ New request</button>` : '') + (rows.length ? `<div class="list">${rows.join('')}</div>` : empty('No meeting requests yet.'));
 }
 function renderAttendance() {
   const d = state.data;
-  if (!d.permissions.is_staff) return pageHead('Attendance','') + empty('Attendance is available to staff.');
+  if (!d.permissions.manage_classes) return pageHead('Attendance','') + empty('Attendance is available to class managers and assigned teachers.');
   if (!state.attendanceClass && d.classes.length) state.attendanceClass = String(d.classes[0].id);
   const cid = Number(state.attendanceClass), day = state.attendanceDay;
   const roster = d.students.filter(s => (s.class_ids || []).map(Number).includes(cid));
@@ -287,8 +334,139 @@ function renderAurascan() {
 }
 function renderAudit() {
   const d = state.data;
-  if (!d.permissions.manage_school) return pageHead('Audit log','') + empty('You do not have permission to view this log.');
+  if (!d.permissions.manage_reports) return pageHead('Audit log','') + empty('You do not have permission to view this log.');
   return pageHead('Audit log','Recent security and school administration actions') + table(['When','User','Action','Detail'],(d.audit || []).map(a => [fmt(a.created_at,true),esc(a.user_id || 'System'),esc(a.action),esc(a.detail)]));
+}
+
+function renderParents() {
+  const d = state.data, parentView = ['parent','guardian'].includes(d.me.role);
+  const links = d.parent_links || [];
+  const rows = links.map(l => [esc(parentView ? l.student_name : l.parent_name), parentView ? '' : esc(l.parent_name), esc(l.relationship || 'Parent/Guardian'), statusBadge(l.active ? 'active' : 'inactive'), parentView ? '' : `<button class="btn small danger" data-action="unlink-parent" data-parent="${l.parent_id}" data-student="${l.student_id}">Unlink</button>`]);
+  return pageHead(parentView ? 'My children' : 'Parent & guardian links', parentView ? 'Only records for your active linked children are shown.' : 'Link parent accounts to students within this school.', !parentView && d.permissions.manage_users ? `<button class="btn primary" data-action="link-parent">+ Link a child</button>` : '') + table(parentView ? ['Child','Relationship','Status'] : ['Parent','Child','Relationship','Status',''], parentView ? rows.map(r => [r[0],r[2],r[3]]) : rows) + (parentView && !links.length ? empty('No active child links yet. Contact your school administrator.') : '');
+}
+
+function renderSettings() {
+  const d = state.data, s = d.settings || {}, can = d.permissions.manage_settings;
+  return pageHead('School settings','Branding, academic years, terms and subjects',can ? `<button class="btn primary" data-action="edit-settings">Edit school settings</button>` : '') + `<div class="grid two"><section class="card"><h2>${esc(s.brand_name || d.school.name)}</h2><p class="muted">${esc(s.academic_year || 'No academic year set')} · ${esc(s.current_term || 'No current term')}</p><p class="small">Timezone: ${esc(s.timezone || 'Africa/Nairobi')}</p>${s.logo_url ? `<img src="${esc(s.logo_url)}" alt="School logo" style="max-height:80px;max-width:100%">` : ''}</section><section class="card"><h2>Academic terms</h2>${table(['Term','Year','Dates'],(d.terms || []).map(t => [esc(t.name),esc(t.academic_year),`${esc(t.start_date || '—')} – ${esc(t.end_date || '—')}`]))}${can ? `<button class="btn small" data-action="new-term" style="margin-top:12px">+ Add term</button>` : ''}</section></div><section class="card" style="margin-top:16px"><h2>Subjects</h2>${table(['Subject','Class'],(d.subjects || []).map(x => [esc(x.name),esc(x.class_id ? (d.classes.find(c => c.id === x.class_id)?.name || x.class_id) : 'All classes')]))}${can ? `<button class="btn small" data-action="new-subject" style="margin-top:12px">+ Add subject</button>` : ''}</section>`;
+}
+
+function renderExams() {
+  const d = state.data, canManage = d.permissions.manage_classes || d.permissions.manage_grading, canCreate = d.permissions.manage_classes;
+  const exams = d.exams || [], results = d.exam_results || [];
+  return pageHead('Exams & results','Exam allocations, approved marks and result visibility',canCreate ? `<button class="btn primary" data-action="new-exam">+ New exam</button>` : '') + (exams.length ? exams.map(e => {
+    const ownResults = results.filter(r => r.exam_id === e.id);
+    return `<section class="card" style="margin-bottom:16px"><div class="meta">${badge(e.class_name,'blue')}${statusBadge(e.status)}<span>${esc(e.exam_date)} · ${e.max_marks} marks</span></div><h2 style="margin-top:10px">${esc(e.title)} · ${esc(e.subject)}</h2><p class="muted small">${esc(e.academic_year || 'Academic year not set')} · ${ownResults.length} visible result(s)</p>${ownResults.length ? table(['Student','Marks','Grade','Status'],ownResults.map(r => [esc(r.student_name),`${r.marks ?? '—'} / ${e.max_marks}`,esc(r.grade || '—'),statusBadge(r.approved ? 'published' : 'draft')])) : empty('No visible approved results.')}<div class="actions">${canManage ? `<button class="btn small" data-action="enter-marks" data-id="${e.id}">Enter marks</button>` : ''}${d.permissions.manage_grading ? `<button class="btn small primary" data-action="publish-exam" data-id="${e.id}">Publish exam</button>` : ''}${ownResults.filter(r => !r.approved && d.permissions.manage_grading).map(r => `<button class="btn small primary" data-action="approve-result" data-exam="${e.id}" data-student="${r.student_id}">Approve ${esc(r.student_name)}</button>`).join('')}</div></section>`;
+  }).join('') : empty('No exams available.'));
+}
+
+function renderReportCards() {
+  const d = state.data, cards = d.report_cards || [];
+  return pageHead('Report cards','Versioned snapshots of approved exam results',d.permissions.manage_grading ? `<button class="btn primary" data-action="new-report-card">+ Generate report card</button>` : '') + (cards.length ? table(['Student','Year / term','Version','Status','Actions'],cards.map(c => [esc(c.student_name),`${esc(c.academic_year)} · ${c.term_id || 'School year'}`,String(c.version),statusBadge(c.status),`<button class="btn small" data-action="view-report-card" data-id="${c.id}">View</button>${c.status !== 'published' && d.permissions.manage_grading ? ` <button class="btn small primary" data-action="publish-report-card" data-id="${c.id}">Publish</button>` : ''}`])) : empty('No report cards available.'));
+}
+
+function renderFinance() {
+  const d = state.data, f = d.finance;
+  if (!f) return pageHead('Finance','School fees, invoices and verified receipts') + empty('Finance records are unavailable or you do not have permission.');
+  const canManage = d.permissions.manage_finance;
+  const callback = state.mpesaCallback ? `<div class="notice success"><b>One-time M-Pesa callback URL:</b><br><code>${esc(state.mpesaCallback)}</code><p class="small">Copy it now. It will not be shown again; rotate it if exposed.</p></div>` : '';
+  return pageHead('Finance','Fees, balances, invoices, payments and receipts',canManage ? `<button class="btn" data-action="mpesa-settings">M-Pesa setup</button> <button class="btn" data-action="new-fee">+ Fee structure</button> <button class="btn primary" data-action="new-invoice">+ Invoice</button>` : '') + callback + `<div class="stats">${stat('Invoiced','KES ' + Number(f.summary.invoiced).toFixed(2))}${stat('Verified paid','KES ' + Number(f.summary.paid).toFixed(2))}${stat('Outstanding','KES ' + Number(f.summary.balance).toFixed(2))}${stat('Receipts',f.receipts.length,'Provider receipts only')}</div><section class="card"><h2>Invoices & balances</h2>${table(['Invoice','Student','Amount','Paid','Balance','Status'],f.invoices.map(i => [esc(i.invoice_number),esc(i.student_name),Number(i.amount).toFixed(2),Number(i.paid).toFixed(2),Number(i.balance).toFixed(2),statusBadge(i.status) + (i.available_for_payment > 0 ? ` <button class="btn small primary" data-action="pay-invoice" data-id="${i.id}">Pay</button>` : '')])) || empty('No invoices yet.')}</section><section class="card" style="margin-top:16px"><h2>Payment attempts & receipts</h2>${f.payments.length ? table(['Reference','Amount','Status','Receipt','Result'],f.payments.map(p => [esc(p.reference),Number(p.amount).toFixed(2),statusBadge(p.status),esc(p.receipt_number || '—'),esc(p.result_desc || '—')])) : empty('No payment attempts. No payment has been fabricated.')}</section>${canManage ? `<section class="card" style="margin-top:16px"><h2>Adjustments & refunds</h2><p class="muted small">Adjustments are authorized ledger entries. Refund requests do not move money until a real provider confirms them.</p><button class="btn small" data-action="new-adjustment">+ New adjustment / refund request</button></section>` : ''}`;
+}
+
+function openTermForm() {
+  openForm('Add academic term', [
+    {name:'name',label:'Term name',required:true,value:'Term 1'}, {name:'academic_year',label:'Academic year',required:true},
+    {name:'start_date',label:'Start date',type:'date'}, {name:'end_date',label:'End date',type:'date'},
+  ], async values => api('/terms', {method:'POST',body:values}));
+}
+function openSubjectForm() {
+  openForm('Add subject', [
+    {name:'name',label:'Subject name',required:true}, {name:'class_id',label:'Class (optional)',type:'select',options:[{value:'',label:'All classes'},...state.data.classes.map(c => ({value:c.id,label:c.name}))]},
+  ], async values => api('/subjects', {method:'POST',body:values}));
+}
+function openReportCardForm() {
+  openForm('Generate report card from approved marks', [
+    {name:'student_id',label:'Student',type:'select',required:true,options:state.data.students.map(s => ({value:s.id,label:s.full_name}))},
+    {name:'term_id',label:'Term',type:'select',options:[{value:'',label:'School year'},...state.data.terms.map(t => ({value:t.id,label:`${t.name} · ${t.academic_year}`}))]},
+    {name:'academic_year',label:'Academic year (if no term)',value:state.data.settings?.academic_year || ''},
+  ], async values => api(`/students/${values.student_id}/report-cards`, {method:'POST',body:{term_id:values.term_id || 0,academic_year:values.academic_year}}));
+}
+function openParentLinkForm() {
+  const parents = state.data.staff.filter(u => ['parent','guardian'].includes(u.role));
+  if (!parents.length) return toast('Create a parent or guardian account first.','error');
+  openForm('Link a parent or guardian to children', [
+    {name:'parent_id',label:'Parent / guardian',type:'select',required:true,options:parents.map(u => ({value:u.id,label:`${u.full_name} · ${u.username}`}))},
+    {name:'student_ids',label:'Children',type:'multi',required:true,options:state.data.students.map(u => ({value:u.id,label:`${u.full_name} · ${u.username}`}))},
+    {name:'relationship',label:'Relationship',value:'Parent/Guardian'},
+  ], async values => api(`/parents/${values.parent_id}/links`, {method:'POST',body:{student_ids:values.student_ids,relationship:values.relationship}}));
+}
+function openSettingsForm() {
+  const s = state.data.settings || {};
+  openForm('School branding and academic settings', [
+    {name:'brand_name',label:'School display name',required:true,value:s.brand_name || state.data.school.name},
+    {name:'logo_url',label:'Logo path or HTTPS URL',value:s.logo_url || ''},
+    {name:'primary_color',label:'Primary color (hex)',value:s.primary_color || '#4f46e5'},
+    {name:'academic_year',label:'Academic year',value:s.academic_year || ''},
+    {name:'current_term',label:'Current term',value:s.current_term || ''},
+    {name:'timezone',label:'Timezone',value:s.timezone || 'Africa/Nairobi'},
+  ], async values => api('/settings', {method:'PUT',body:values}));
+}
+function openExamForm() {
+  openForm('Create exam', [
+    {name:'class_id',label:'Class',type:'select',required:true,options:state.data.classes.map(c => ({value:c.id,label:c.name}))},
+    {name:'term_id',label:'Term',type:'select',options:[{value:'',label:'School year'},...state.data.terms.map(t => ({value:t.id,label:`${t.name} · ${t.academic_year}`}))]},
+    {name:'title',label:'Exam title',required:true}, {name:'subject',label:'Subject',required:true,value:'General'},
+    {name:'exam_date',label:'Exam date',type:'date',required:true}, {name:'max_marks',label:'Maximum marks',type:'number',required:true,value:100,min:1},
+    {name:'grading_scheme_id',label:'Grading scheme',type:'select',options:state.data.grading_schemes.map(s => ({value:s.id || '',label:s.name}))},
+  ], async values => api('/exams', {method:'POST',body:values}));
+}
+function openMarkForm(exam) {
+  const students = state.data.students.filter(s => (s.class_ids || []).map(Number).includes(Number(exam.class_id)));
+  openForm(`Enter marks · ${exam.title}`, [
+    {name:'student_id',label:'Student',type:'select',required:true,options:students.map(s => ({value:s.id,label:s.full_name}))},
+    {name:'marks',label:`Marks (maximum ${exam.max_marks})`,type:'number',required:true,min:0,max:exam.max_marks},
+    {name:'feedback',label:'Feedback',type:'textarea'}, {name:'reason',label:'Reason for editing approved marks',help:'Required when replacing an approved mark'},
+  ], async values => api(`/exams/${exam.id}/results/${values.student_id}`, {method:'PUT',body:values}));
+}
+async function viewReportCard(id) {
+  const result = await api(`/report-cards/${id}`), c = result.card;
+  showModal(`Report card · ${result.student.full_name}`, `<div class="modal-body"><p><b>${esc(result.school.name)}</b> · ${esc(c.academic_year)} · version ${c.version} ${statusBadge(c.status)}</p>${table(['Subject','Marks','Grade','Feedback'],result.entries.map(e => [esc(e.subject),`${e.marks} / ${e.max_marks}`,esc(e.grade),esc(e.feedback || '—')]))}</div>`, true);
+}
+function openMpesaForm() {
+  openForm('M-Pesa Daraja setup (server secrets)', [
+    {name:'environment',label:'Environment',type:'select',value:'sandbox',options:[{value:'sandbox',label:'Sandbox'},{value:'live',label:'Live'}]},
+    {name:'shortcode',label:'Business shortcode',required:true}, {name:'till_number',label:'Till number (if Buy Goods)',value:''},
+    {name:'public_url',label:'Public HTTPS callback base URL',required:true,placeholder:'https://school.example.com'},
+    {name:'consumer_key',label:'Daraja consumer key',type:'password',required:true}, {name:'consumer_secret',label:'Daraja consumer secret',type:'password',required:true},
+    {name:'passkey',label:'Daraja passkey',type:'password',required:true}, {name:'callback_secret',label:'Optional callback relay HMAC secret',type:'password'},
+  ], async values => { const result = await api('/finance/mpesa', {method:'PUT',body:values}); state.mpesaCallback = result.callback_url || ''; });
+}
+function openInvoiceForm() {
+  openForm('Create school invoice', [
+    {name:'student_id',label:'Student',type:'select',required:true,options:state.data.students.map(s => ({value:s.id,label:s.full_name}))},
+    {name:'description',label:'Description',required:true,value:'School fees'}, {name:'amount',label:'Amount (KES)',type:'number',required:true,min:1},
+    {name:'due_date',label:'Due date',type:'date'},
+  ], async values => api('/finance/invoices', {method:'POST',body:values}));
+}
+function openFeeForm() {
+  openForm('Create fee structure', [
+    {name:'name',label:'Fee name',required:true}, {name:'class_id',label:'Class (optional)',type:'select',options:[{value:'',label:'All eligible students'},...state.data.classes.map(c => ({value:c.id,label:c.name}))]},
+    {name:'amount',label:'Amount (KES)',type:'number',required:true,min:1}, {name:'due_date',label:'Due date',type:'date'}, {name:'academic_year',label:'Academic year'},
+  ], async values => api('/finance/fee-structures', {method:'POST',body:values}));
+}
+function openAdjustmentForm() {
+  const f = state.data.finance;
+  openForm('Adjustment or refund request', [
+    {name:'invoice_id',label:'Invoice',type:'select',required:true,options:f.invoices.map(i => ({value:i.id,label:`${i.invoice_number} · ${i.student_name}`}))},
+    {name:'kind',label:'Type',type:'select',value:'adjustment',options:[{value:'adjustment',label:'Ledger adjustment'},{value:'refund',label:'Refund request (not paid automatically)'}]},
+    {name:'amount',label:'Amount (KES)',type:'number',required:true}, {name:'reason',label:'Reason',type:'textarea',required:true},
+  ], async values => api('/finance/adjustments', {method:'POST',body:values}));
+}
+function openPayForm(invoice) {
+  const key = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2));
+  openForm(`Pay invoice ${invoice.invoice_number}`, [
+    {name:'phone',label:'M-Pesa phone number',required:true,placeholder:'0712 345 678'},
+    {name:'amount',label:'Amount (KES)',type:'number',required:true,min:1,value:invoice.available_for_payment},
+  ], async values => api(`/finance/invoices/${invoice.id}/pay`, {method:'POST',body:{...values,idempotency_key:key}}));
 }
 
 function openAurascanForm() {
@@ -300,32 +478,42 @@ function openAurascanForm() {
 function openUserForm(existing = null, defaults = {}) {
   const d = state.data, edit = !!existing;
   const canManage = d.permissions.manage_users;
-  const roles = canManage ? Object.entries(ROLE_LABELS).map(([value,label]) => ({value,label})) : [{value:'student',label:'Student'}];
-  const current = existing || {full_name:'',role:defaults.role || 'student',position:'',active:true,class_id:defaults.class_id || ''};
+  const canGrant = !!d.permissions.can_grant_permissions;
+  const current = existing || {full_name:'',email:'',role:defaults.role || 'student',position:'',active:true,class_id:defaults.class_id || '',permissions:[]};
+  const privilegedRoles = new Set(['school_admin','principal','deputy_principal','deputy_welfare','deputy_academics_discipline','head_of_studies','head_of_subject','head_of_department','custom_admin','custom']);
+  const canChangeRole = canGrant || !edit;
+  const roles = canGrant ? Object.entries(ROLE_LABELS).map(([value,label]) => ({value,label})) : canManage && canChangeRole
+    ? Object.entries(ROLE_LABELS).filter(([role]) => !privilegedRoles.has(role) && (role !== 'student' || defaults.role === 'student' || d.permissions.can_manage_class_admin)).map(([value,label]) => ({value,label}))
+    : [{value:current.role || 'student',label:ROLE_LABELS[current.role] || 'Student'}];
+  const canAllocateClass = !!d.permissions.can_manage_class_admin || (!edit && defaults.role === 'student' && !!d.permissions.can_enroll_students);
   const fields = [
     {name:'full_name',label:'Full name',required:true,value:current.full_name},
+    ...(canGrant || !edit ? [{name:'email',label:'Email for password recovery',type:'email',value:current.email || ''}] : []),
     ...(!edit ? [{name:'username',label:'Username',required:true,value:''},{name:'password',label:'Temporary password',type:'password',required:true,help:'At least 8 characters'}] : []),
     {name:'role',label:'School position',type:'select',required:true,value:current.role,options:roles},
     {name:'position',label:'Display title',value:current.position || ROLE_LABELS[current.role] || ''},
-    {name:'class_id',label:'Class (required for students)',type:'select',value:current.class_id || '',options:[{value:'',label:'No class'},...d.classes.map(c => ({value:c.id,label:c.name}))]},
+    ...(canAllocateClass ? [{name:'class_id',label:'Class (required for students)',type:'select',value:current.class_id || '',options:[{value:'',label:'No class'},...d.classes.map(c => ({value:c.id,label:c.name}))]}] : []),
   ];
+  if (canGrant) fields.push({name:'permissions',label:'Limited permissions (optional)',type:'multi',value:current.permissions || [],help:'Staff only; student and parent accounts cannot retain staff grants.',options:Object.entries({view_all:'View all classes',manage_users:'Manage people',manage_classes:'Manage classes',manage_timetable:'Manage timetables',manage_settings:'School settings',manage_finance:'Finance',manage_reports:'Reports',manage_grading:'Marks approval',manage_aurascan:'AuraScan sync'})});
   if (edit) fields.push({name:'active',label:'Active account',type:'checkbox',value:!!current.active});
   openForm(edit ? 'Edit person and position' : (current.role === 'student' ? 'Register student' : 'Add school person'), fields, async values => {
-    if (edit) await api(`/users/${existing.id}`, {method:'PUT',body:{full_name:values.full_name,role:values.role,position:values.position,active:values.active}});
-    else await api('/users', {method:'POST',body:{...values,class_id:values.class_id || null}});
+    const body = {...values,class_id:values.class_id || null,permissions:values.permissions || []};
+    if (!canGrant || ['student','parent','guardian'].includes(body.role)) delete body.permissions;
+    if (edit) await api(`/users/${existing.id}`, {method:'PUT',body:{...body,active:values.active}});
+    else await api('/users', {method:'POST',body});
   });
 }
 function openClassForm(existing = null) {
   const c = existing || {};
   openForm(existing ? 'Edit class' : 'Create class', [
     {name:'name',label:'Class name',required:true,value:c.name || ''},
-    {name:'class_teacher_id',label:'Class teacher',type:'select',value:c.class_teacher_id || '',options:[{value:'',label:'Not assigned'},...state.data.staff.map(u => ({value:u.id,label:`${u.full_name} · ${u.role_label}`}))]},
+    {name:'class_teacher_id',label:'Class teacher',type:'select',value:c.class_teacher_id || '',options:[{value:'',label:'Not assigned'},...state.data.staff.filter(staffOnly).map(u => ({value:u.id,label:`${u.full_name} · ${u.role_label}`}))]},
     {name:'subject',label:'Main subject',value:c.subjects?.[0] || 'General'},
   ], async values => { if (existing) await api(`/classes/${existing.id}`,{method:'PUT',body:values}); else await api('/classes',{method:'POST',body:values}); });
 }
 function openAssignTeacherForm(cid) {
   openForm('Assign a teacher', [
-    {name:'teacher_id',label:'Teacher',type:'select',required:true,options:state.data.staff.map(u => ({value:u.id,label:`${u.full_name} · ${u.role_label}`}))},
+    {name:'teacher_id',label:'Teacher',type:'select',required:true,options:state.data.staff.filter(staffOnly).map(u => ({value:u.id,label:`${u.full_name} · ${u.role_label}`}))},
     {name:'subject',label:'Subject',required:true,value:'General'},
     {name:'is_class_teacher',label:'Make this the class teacher',type:'checkbox'},
   ], async values => api(`/classes/${cid}/teachers`,{method:'POST',body:values}));
@@ -345,6 +533,12 @@ function entryRow(entry = {}) {
     <label class="field"><span>Room / online room</span><input data-k="room" value="${esc(entry.room || '')}"></label>
   </div><div class="entry-actions"><label class="check-field"><input type="checkbox" data-k="class_teacher" ${entry.class_teacher ? 'checked' : ''}> Class teacher</label><button type="button" class="btn small danger" data-remove-entry>Remove</button></div></div>`;
 }
+function openSubstitutionForm(timetable, entry) {
+  openForm('Substitute timetable teacher', [
+    {name:'new_teacher_id',label:'Replacement teacher',type:'select',required:true,options:state.data.staff.filter(u => !['student','parent','guardian'].includes(u.role)).map(u => ({value:u.id,label:`${u.full_name} · ${u.role_label}`}))},
+    {name:'reason',label:'Reason',type:'textarea',required:true,value:'Teacher substitution'},
+  ], async values => api(`/timetables/${timetable.id}/entries/${entry.id}/substitute`, {method:'POST',body:values}));
+}
 function openTimetableForm(existing = null) {
   const entries = existing?.entries?.length ? existing.entries : [{}];
   showModal(existing ? 'Edit timetable draft' : 'Create timetable', `<form id="timetable-form"><div class="modal-body"><label class="field"><span>Timetable name</span><input id="timetable-name" required value="${esc(existing?.name || 'School timetable')}"></label><div id="timetable-entries">${entries.map(entryRow).join('')}</div><button type="button" class="btn" id="add-timetable-entry">+ Add lesson</button><div class="form-error" id="timetable-error"></div><div class="form-actions"><button class="btn primary" type="submit">Save draft</button><button type="button" class="btn" data-close-modal>Cancel</button></div></div></form>`, true);
@@ -356,8 +550,8 @@ function openTimetableForm(existing = null) {
     try {
       const items = $$('[data-entry]',form).map(row => { const get = k => row.querySelector(`[data-k="${k}"]`); return {class_id:get('class_id').value,teacher_id:get('teacher_id').value,subject:get('subject').value,weekday:get('weekday').value,start:get('start').value,end:get('end').value,room:get('room').value,class_teacher:get('class_teacher').checked}; });
       const body = {name:$('#timetable-name').value,entries:items};
-      if (existing) await api(`/timetables/${existing.id}`,{method:'PUT',body}); else await api('/timetables',{method:'POST',body});
-      closeModal(); toast('Timetable draft saved','success'); await load();
+      const result = existing ? await api(`/timetables/${existing.id}`,{method:'PUT',body}) : await api('/timetables',{method:'POST',body});
+      closeModal(); toast(result.conflicts?.length ? `Draft saved with ${result.conflicts.length} conflict warning(s); publishing is blocked until resolved.` : 'Timetable draft saved', result.conflicts?.length ? 'error' : 'success'); await load();
     } catch (err) { error.textContent = err.message; }
   };
 }
@@ -401,7 +595,7 @@ function openAssemblyForm() {
   ],async values => api('/assemblies',{method:'POST',body:values}));
 }
 function openGroupForm() {
-  const staff = state.data.staff.filter(u => u.id !== state.data.me.id);
+  const staff = state.data.staff.filter(u => staffOnly(u) && u.id !== state.data.me.id);
   openForm('Create teacher group',[
     {name:'name',label:'Group name',required:true},
     {name:'purpose',label:'Purpose',type:'textarea'},
@@ -410,7 +604,7 @@ function openGroupForm() {
 }
 function openRequestForm() {
   const me = state.data.me;
-  const recipients = me.role === 'student' ? state.data.staff : [...state.data.staff.filter(u => u.id !== me.id),...state.data.students.filter(u => u.id !== me.id)];
+  const recipients = me.role === 'student' ? state.data.staff.filter(staffOnly) : [...state.data.staff.filter(u => staffOnly(u) && u.id !== me.id),...state.data.students.filter(u => u.id !== me.id)];
   openForm('Request a meeting or call',[
     {name:'recipient_id',label:'Who do you want to contact?',type:'select',required:true,options:recipients.map(u => ({value:u.id,label:`${u.full_name} · ${u.role_label}`}))},
     {name:'mode',label:'Meeting type',type:'select',value:'physical',options:[{value:'physical',label:'Physical talk'},{value:'online',label:'Online / digital talk'}]},
@@ -435,6 +629,25 @@ async function handleAction(action, data) {
   const d = state.data;
   if (action === 'logout') return logout();
   if (action === 'edit-aurascan') return openAurascanForm();
+  if (action === 'link-parent') return openParentLinkForm();
+  if (action === 'unlink-parent') { if (confirm('Remove this parent link? Existing records will no longer be visible to that parent.')) { await api(`/parents/${data.parent}/links/${data.student}`, {method:'DELETE'}); await load(); } return; }
+  if (action === 'edit-settings') return openSettingsForm();
+  if (action === 'new-term') return openTermForm();
+  if (action === 'new-subject') return openSubjectForm();
+  if (action === 'new-exam') return openExamForm();
+  if (action === 'enter-marks') { const exam = d.exams.find(x => x.id === Number(data.id)); if (exam) openMarkForm(exam); return; }
+  if (action === 'publish-exam') { await api(`/exams/${data.id}/publish`, {method:'POST',body:{}}); await load(); return; }
+  if (action === 'approve-result') { await api(`/exams/${data.exam}/results/${data.student}/approve`, {method:'POST',body:{}}); await load(); return; }
+  if (action === 'new-report-card') return openReportCardForm();
+  if (action === 'view-report-card') return viewReportCard(Number(data.id));
+  if (action === 'publish-report-card') { await api(`/report-cards/${data.id}/publish`, {method:'POST',body:{}}); await load(); return; }
+  if (action === 'mpesa-settings') return openMpesaForm();
+  if (action === 'new-invoice') return openInvoiceForm();
+  if (action === 'new-fee') return openFeeForm();
+  if (action === 'new-adjustment') return openAdjustmentForm();
+  if (action === 'pay-invoice') { const invoice = d.finance.invoices.find(x => x.id === Number(data.id)); if (invoice) openPayForm(invoice); return; }
+  if (action === 'unpublish-timetable') { if (confirm('Unpublish this timetable? It will remain in history.')) { await api(`/timetables/${data.id}/unpublish`, {method:'POST',body:{}}); await load(); } return; }
+  if (action === 'substitute-teacher') { const t = d.timetables.find(x => x.id === Number(data.timetable)) || d.timetable; const entry = t?.entries.find(x => x.id === Number(data.entry)); if (t && entry) openSubstitutionForm(t, entry); return; }
   if (action === 'new-user') return openUserForm();
   if (action === 'edit-user') { const u = [...d.staff,...d.students].find(x => x.id === Number(data.id)); if (u) openUserForm(u); return; }
   if (action === 'new-student') return openUserForm(null,{role:'student'});
@@ -485,7 +698,7 @@ window.addEventListener('hashchange', () => { if (state.data) { state.page = loc
 
 /* Online rooms use authenticated WebRTC signaling between the two accepted participants.
    Camera frames go directly browser-to-browser; the server only relays connection hints. */
-const meetingRuntime = {pc:null,socket:null,stream:null,pendingIce:[],room:'',meeting:null};
+const meetingRuntime = {pc:null,socket:null,stream:null,pendingIce:[],room:'',meeting:null,iceServers:[]};
 function meetingStatus(text) { const el = $('#meeting-status'); if (el) el.textContent = text; }
 function sendSignal(type, data) {
   const socket = meetingRuntime.socket;
@@ -494,7 +707,7 @@ function sendSignal(type, data) {
 function ensurePeer() {
   if (meetingRuntime.pc) return meetingRuntime.pc;
   if (!window.RTCPeerConnection) throw new Error('This browser does not support WebRTC.');
-  const pc = new RTCPeerConnection({iceServers:[]});
+  const pc = new RTCPeerConnection({iceServers:meetingRuntime.iceServers || []});
   meetingRuntime.pc = pc;
   if (meetingRuntime.stream) meetingRuntime.stream.getTracks().forEach(track => pc.addTrack(track,meetingRuntime.stream));
   pc.ontrack = event => { const video = $('#meeting-remote-video'); if (video) video.srcObject = event.streams[0] || new MediaStream([event.track]); };
@@ -519,7 +732,7 @@ async function maybeOffer(userId) {
   if (Number(state.data?.me?.id) < Number(userId)) await makeOffer();
 }
 async function connectMeeting(meeting, room, stream) {
-  meetingRuntime.room = room; meetingRuntime.meeting = meeting; meetingRuntime.stream = stream;
+  meetingRuntime.room = room; meetingRuntime.meeting = meeting; meetingRuntime.stream = stream; meetingRuntime.iceServers = meeting.ice_servers || [];
   const protocol = location.protocol === 'https:' ? 'wss' : 'ws';
   const socket = new WebSocket(`${protocol}://${location.host}/api/school-hub/ws/meeting/${encodeURIComponent(room)}?token=${encodeURIComponent(state.token)}`);
   meetingRuntime.socket = socket;
@@ -544,6 +757,25 @@ async function connectMeeting(meeting, room, stream) {
     } catch (err) { meetingStatus(err.message || 'A meeting connection message could not be processed.'); }
   };
 }
+function toggleMeetingTrack(kind) {
+  const stream = meetingRuntime.stream; if (!stream) return meetingStatus('Enable your camera and microphone first.');
+  const track = kind === 'audio' ? stream.getAudioTracks()[0] : stream.getVideoTracks()[0];
+  if (!track) return meetingStatus(`No ${kind === 'audio' ? 'microphone' : 'camera'} track is available.`);
+  track.enabled = !track.enabled; meetingStatus(`${kind === 'audio' ? 'Microphone' : 'Camera'} ${track.enabled ? 'on' : 'off'}.`);
+}
+function closeMeeting() {
+  try { meetingRuntime.socket?.close(); } catch {}
+  try { meetingRuntime.pc?.close(); } catch {}
+  meetingRuntime.stream?.getTracks().forEach(track => track.stop());
+  meetingRuntime.socket = null; meetingRuntime.pc = null; meetingRuntime.stream = null; meetingRuntime.pendingIce = [];
+}
+async function reconnectMeeting() {
+  const meeting = meetingRuntime.meeting, room = meetingRuntime.room; if (!meeting || !room) return;
+  closeMeeting(); meetingStatus('Reconnecting…');
+  try { const stream = await navigator.mediaDevices.getUserMedia({video:true,audio:true}); await connectMeeting(meeting,room,stream); }
+  catch (err) { meetingStatus(err.message || 'Reconnection failed. Check camera permission and your network.'); }
+}
+
 async function renderOnline() {
   const room = new URLSearchParams(location.search).get('room') || '';
   if (!state.token) return renderAuth('Sign in to join this online meeting.');
@@ -551,7 +783,7 @@ async function renderOnline() {
   try {
     const [meeting, meResult] = await Promise.all([api(`/meeting/${encodeURIComponent(room)}`),api('/me')]);
     state.data = {...(state.data || {}),me:meResult.user};
-    app.innerHTML = `<div class="meeting-room">${pageHead('Online meeting room',`${meeting.sender_name} ↔ ${meeting.recipient_name}`)}<div class="notice ${meeting.status === 'accepted' ? 'success' : 'error'}">${esc(meeting.status === 'accepted' ? 'The meeting was accepted. Enable your camera to join.' : 'This meeting is not active.')}</div><div class="meeting-grid"><div class="meeting-card"><h2>Your camera</h2><video id="meeting-local-video" class="meeting-video" autoplay muted playsinline></video><button class="btn primary" id="start-meeting-camera" style="margin-top:12px">Enable camera & microphone</button></div><div class="meeting-card"><h2>Other participant</h2><video id="meeting-remote-video" class="meeting-video" autoplay playsinline></video><div id="meeting-status" class="muted small" style="margin-top:12px">Camera and microphone are off until you enable them.</div></div></div><section class="meeting-card" style="margin-top:16px"><h2>Meeting details</h2><p><b>Reason:</b> ${esc(meeting.reason || 'No reason provided')}</p><p><b>Mode:</b> ${esc(meeting.mode)} · <b>Status:</b> ${esc(meeting.status)}</p><p class="muted small">For calls across the public internet, the deployment also needs a TURN server. No phone call is placed by this feature.</p><a class="btn" href="/school-hub">Back to School Hub</a></section></div>`;
+    app.innerHTML = `<div class="meeting-room">${pageHead('Online meeting room',`${meeting.sender_name} ↔ ${meeting.recipient_name}`)}<div class="notice ${meeting.status === 'accepted' ? 'success' : 'error'}">${esc(meeting.status === 'accepted' ? 'The meeting was accepted. Enable your camera to join.' : 'This meeting is not active.')}</div><div class="meeting-grid"><div class="meeting-card"><h2>Your camera</h2><video id="meeting-local-video" class="meeting-video" autoplay muted playsinline></video><button class="btn primary" id="start-meeting-camera" style="margin-top:12px">Enable camera & microphone</button><div class="form-actions"><button class="btn small" id="toggle-meeting-mic">Mute / unmute</button><button class="btn small" id="toggle-meeting-camera">Camera on / off</button><button class="btn small" id="reconnect-meeting">Reconnect</button><button class="btn small danger" id="end-meeting">End meeting</button></div></div><div class="meeting-card"><h2>Other participant</h2><video id="meeting-remote-video" class="meeting-video" autoplay playsinline></video><div id="meeting-status" class="muted small" style="margin-top:12px">Camera and microphone are off until you enable them.</div></div></div><section class="meeting-card" style="margin-top:16px"><h2>Meeting details</h2><p><b>Reason:</b> ${esc(meeting.reason || 'No reason provided')}</p><p><b>Mode:</b> ${esc(meeting.mode)} · <b>Status:</b> ${esc(meeting.status)}</p><p class="muted small">For calls across the public internet, the deployment also needs a TURN server. No phone call is placed by this feature.</p><a class="btn" href="/school-hub">Back to School Hub</a></section></div>`;
     $('#start-meeting-camera').onclick = async () => {
       const button = $('#start-meeting-camera'); button.disabled = true;
       try {
@@ -560,7 +792,13 @@ async function renderOnline() {
         await connectMeeting(meeting,room,stream);
       } catch (err) { button.disabled = false; meetingStatus(err.message || 'Camera or microphone permission was not granted.'); }
     };
-    window.addEventListener('beforeunload',() => { meetingRuntime.socket?.close(); meetingRuntime.stream?.getTracks().forEach(track => track.stop()); },{once:true});
+    $('#toggle-meeting-mic').onclick = () => toggleMeetingTrack('audio');
+    $('#toggle-meeting-camera').onclick = () => toggleMeetingTrack('video');
+    $('#reconnect-meeting').onclick = reconnectMeeting;
+    $('#end-meeting').onclick = () => { closeMeeting(); meetingStatus('Meeting ended. Camera and microphone are off.'); };
+    const hasTurn = (meeting.ice_servers || []).some(server => JSON.stringify(server.urls).includes('turn'));
+    if (!hasTurn) meetingStatus('No TURN server is configured. Calls may fail across restrictive networks; contact the school administrator.');
+    window.addEventListener('beforeunload',() => closeMeeting(),{once:true});
   } catch (err) { app.innerHTML = `<div class="meeting-room"><div class="notice error">${esc(err.message)}</div><a href="/school-hub">Back to School Hub</a></div>`; }
 }
 

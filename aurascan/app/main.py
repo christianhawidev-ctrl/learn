@@ -1107,6 +1107,16 @@ from app import plus_aide as _plus_aide  # noqa: E402,F401  (Ask AuraScan: staff
 from app import plus_erase as _plus_erase  # noqa: E402,F401  (Delete data: people, kinds of data by date, leftovers, wipe; undo copy for 7 days)
 # Multi-school Learning Hub: isolated school accounts, roles, portals and learning workflows.
 from app import school_hub as _school_hub  # noqa: E402,F401
+# LearnLive Brain Lab and private AI library.  This is additive: the existing
+# AuraScan and School Hub routers and databases remain in place.
+from app import learn_live_routes as _learn_live  # noqa: E402,F401
+
+app.include_router(_learn_live.router)
+
+
+@app.on_event("startup")
+def _learn_live_startup():
+    _learn_live.ll.init_db()
 
 
 @app.on_event("startup")
@@ -1139,6 +1149,50 @@ async def no_cache_static(request: Request, call_next):
     resp = await call_next(request)
     if request.url.path.startswith("/static/"):
         resp.headers.update(NO_CACHE)
+    return resp
+
+
+_SCHOOL_HUB_RATE = {}
+_SCHOOL_HUB_RATE_LOCK = threading.Lock()
+
+
+@app.middleware("http")
+async def school_hub_security(request: Request, call_next):
+    global _SCHOOL_HUB_RATE
+    path = request.url.path
+    is_school_hub = path.startswith("/api/school-hub") or path.startswith("/school-hub") or path.startswith("/api/learn-live") or path in {"/school", "/teacher", "/student", "/principal"}
+    if is_school_hub and request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        limit = int(os.environ.get("SCHOOL_HUB_RATE_LIMIT", "120") or 0)
+        if limit > 0:
+            now = time.time()
+            key = (request.client.host if request.client else "unknown", path.split("?")[0])
+            with _SCHOOL_HUB_RATE_LOCK:
+                window, count = _SCHOOL_HUB_RATE.get(key, (now, 0))
+                if now - window >= 60:
+                    window, count = now, 0
+                count += 1
+                _SCHOOL_HUB_RATE[key] = (window, count)
+                # Keep the in-memory map bounded during long-running deployments.
+                if len(_SCHOOL_HUB_RATE) > 5000:
+                    _SCHOOL_HUB_RATE = {k: v for k, v in _SCHOOL_HUB_RATE.items() if now - v[0] < 300}
+            if count > limit:
+                return JSONResponse({"detail": "Too many requests; try again shortly"}, status_code=429,
+                                    headers={"Retry-After": "60"})
+    resp = await call_next(request)
+    if is_school_hub or path.startswith("/static/school-hub"):
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("Referrer-Policy", "no-referrer")
+        resp.headers.setdefault("Permissions-Policy", "camera=(self), microphone=(self), geolocation=()")
+        resp.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+        resp.headers.setdefault("Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob: https:; connect-src 'self' ws: wss: https:; "
+            "media-src 'self' blob: data:; frame-ancestors 'self'; base-uri 'none'; form-action 'self'")
+        if path.startswith("/api/school-hub") or path.startswith("/api/learn-live"):
+            resp.headers["Cache-Control"] = "no-store"
+        forwarded_https = request.headers.get("x-forwarded-proto", "").split(",")[0].strip() == "https"
+        if forwarded_https or request.url.scheme == "https" or os.environ.get("SCHOOL_HUB_HTTPS") == "1":
+            resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     return resp
 
 

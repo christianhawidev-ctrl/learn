@@ -108,6 +108,9 @@ npm run build
 # Build the version served below /learnlive by the combined server
 npm run build:combined
 
+# Build local Capacitor assets with relative URLs, then sync the Android project
+npm run android:sync
+
 # Serve an existing combined build; AuraScan must already be running
 npm start
 ```

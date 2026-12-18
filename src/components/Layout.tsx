@@ -1,6 +1,6 @@
 import { Link, NavLink, Outlet, useNavigate } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
-import { GraduationCap, LayoutDashboard, BookOpen, CalendarDays, ScanFace, UserRound, LogOut, Video, Menu, X, BadgeCheck, Trophy, Search } from 'lucide-react';
+import { GraduationCap, LayoutDashboard, BookOpen, CalendarDays, ScanFace, UserRound, LogOut, Video, Menu, BadgeCheck, Trophy, Search, Brain, Bot } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { initials } from '../lib/api';
 import { useState } from 'react';
@@ -12,12 +12,14 @@ const links = [
   { to: '/classes', label: 'My Classes', icon: BookOpen },
   { to: '/schedule', label: 'Schedule & Live', icon: CalendarDays },
   { to: '/achievements', label: 'Achievements', icon: Trophy },
+  { to: '/brain-lab', label: '3D Brain Lab', icon: Brain },
+  { to: '/ai-assistant', label: 'Private AI Assistant', icon: Bot },
   { to: '/face-setup', label: 'Face Registration', icon: ScanFace },
   { to: '/profile', label: 'My Profile', icon: UserRound },
 ];
 export default function Layout() {
   const { profile, signOut } = useAuth(); const nav = useNavigate(); const [open, setOpen] = useState(false);
-  const out = async () => { await signOut(); nav('/'); };
+  const out = async () => { await signOut(); localStorage.removeItem('school_hub_token'); localStorage.removeItem('learnlive_token'); nav('/'); };
   const isMac = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent);
   const Sidebar = (
     <div className="flex flex-col h-full">

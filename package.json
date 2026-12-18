@@ -7,12 +7,19 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "build:combined": "tsc -b && vite build --mode combined",
+    "build:android": "tsc -b && vite build --mode android --outDir dist-android",
     "lint": "eslint .",
     "preview": "vite preview",
     "start": "node server.mjs",
-    "start:combined": "bash scripts/start-combined.sh"
+    "start:combined": "bash scripts/start-combined.sh",
+    "android:sync": "npm run build:android && cap sync android",
+    "android:open": "cap open android",
+    "android:apk": "npm run build:android && cap sync android && cd android && ./gradlew assembleDebug"
   },
   "dependencies": {
+    "@capacitor/android": "^8.7.1",
+    "@capacitor/cli": "^8.7.1",
+    "@capacitor/core": "^8.7.1",
     "@supabase/supabase-js": "^2.99.1",
     "@tailwindcss/vite": "^4.2.1",
     "framer-motion": "^12.35.0",
@@ -20,13 +27,15 @@
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "react-router-dom": "^7.13.1",
-    "tailwindcss": "^4.2.1"
+    "tailwindcss": "^4.2.1",
+    "three": "^0.187.0"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.1",
     "@types/node": "^24.19.1",
     "@types/react": "^19.2.7",
     "@types/react-dom": "^19.2.3",
+    "@types/three": "^0.187.0",
     "@vitejs/plugin-react": "^5.1.1",
     "eslint": "^9.39.1",
     "eslint-plugin-react-hooks": "^7.0.1",
