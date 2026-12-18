@@ -1155,6 +1155,12 @@ def ask(b: AskIn, user=Depends(_user_ok)):
     q = b.q.strip()
     conf = _ai_conf(s) if b.engine != "offline" else None
     engine, note, err = "offline", "", ""
+    if conf and s.get("org_type", "school") == "school":
+        # School questions, people, attendance and documents must never be
+        # sent to a hosted provider or to Ollama.  Keep the existing built-in
+        # offline assistant, but do not silently transmit school data.
+        conf = None
+        note = "Model AI is disabled for school data; the built-in offline assistant was used."
     if conf:
         with core.db() as c:
             used_today = c.execute("SELECT COUNT(*) FROM aide_chats WHERE day=? AND engine LIKE 'ai:%'", (_today().isoformat(),)).fetchone()[0]

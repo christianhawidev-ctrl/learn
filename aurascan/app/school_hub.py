@@ -11,20 +11,25 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import os
 import re
 import secrets
+import smtplib
 import sqlite3
 import time
 from contextlib import contextmanager
-from datetime import date
+from email.message import EmailMessage
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from app import main as core
+from app.school_mpesa import DarajaClient, DarajaError, normalize_phone
 
 router = APIRouter(prefix="/api/school-hub", tags=["School hub"])
 page_router = APIRouter()
@@ -44,6 +49,7 @@ MEETING_PEERS = {}
 ROLE_LABELS = {
     "school_admin": "School Administrator",
     "principal": "Principal",
+    "deputy_principal": "Deputy Principal",
     "deputy_welfare": "Deputy — Student Welfare",
     "deputy_academics_discipline": "Deputy — Academics & Discipline",
     "head_of_studies": "Head of Studies",
@@ -53,15 +59,54 @@ ROLE_LABELS = {
     "subject_teacher": "Subject Teacher",
     "teacher": "Teacher",
     "staff": "Staff",
+    "custom_admin": "Custom Administrator",
+    "custom": "Custom Position",
     "student": "Student",
+    "parent": "Parent / Guardian",
+    "guardian": "Parent / Guardian",
 }
+PARENT_ROLES = {"parent", "guardian"}
 LEADERSHIP = {
-    "school_admin", "principal", "deputy_welfare", "deputy_academics_discipline",
+    "school_admin", "principal", "deputy_principal", "deputy_welfare", "deputy_academics_discipline",
     "head_of_studies", "head_of_subject", "head_of_department",
 }
-MANAGE_ALL = {"school_admin", "principal", "head_of_studies"}
-HEAD_ROLES = {"school_admin", "principal", "deputy_welfare", "deputy_academics_discipline", "head_of_studies", "head_of_subject", "head_of_department"}
+MANAGE_ALL = {"school_admin", "principal", "deputy_principal", "head_of_studies"}
+HEAD_ROLES = {"school_admin", "principal", "deputy_principal", "deputy_welfare", "deputy_academics_discipline", "head_of_studies", "head_of_subject", "head_of_department"}
 TEACHER_ROLES = {"class_teacher", "subject_teacher", "teacher"}
+CUSTOM_PERMISSIONS = {
+    "view_all", "manage_users", "manage_classes", "manage_timetable", "manage_settings",
+    "manage_finance", "manage_reports", "manage_grading", "manage_aurascan",
+}
+PERMISSION_LABELS = {
+    "view_all": "View all school classes and records",
+    "manage_users": "Manage people and enrolment",
+    "manage_classes": "Manage classes and teacher allocations",
+    "manage_timetable": "Manage timetables",
+    "manage_settings": "Manage school settings and academic terms",
+    "manage_finance": "Manage school finance",
+    "manage_reports": "View leadership reports and audit history",
+    "manage_grading": "Approve and edit marks",
+    "manage_aurascan": "Manage this school's AuraScan synchronization",
+}
+# Role defaults are deliberately separate from per-user grants.  In particular,
+# a custom position never inherits leadership rights merely because it is staff.
+# The school administrator and principal can grant additional permissions to any
+# staff position through the explicit permission list.
+ROLE_PERMISSIONS = {
+    "school_admin": frozenset(CUSTOM_PERMISSIONS),
+    "principal": frozenset(CUSTOM_PERMISSIONS - {"manage_aurascan"}),
+    "deputy_principal": frozenset(CUSTOM_PERMISSIONS - {"manage_aurascan"}),
+    "head_of_studies": frozenset({
+        "view_all", "manage_users", "manage_classes", "manage_timetable",
+        "manage_settings", "manage_reports", "manage_grading",
+    }),
+    "deputy_welfare": frozenset({"view_all"}),
+    "deputy_academics_discipline": frozenset({
+        "view_all", "manage_classes", "manage_timetable", "manage_reports", "manage_grading",
+    }),
+    "head_of_subject": frozenset({"view_all", "manage_reports", "manage_grading"}),
+    "head_of_department": frozenset({"view_all", "manage_reports", "manage_grading"}),
+}
 ALLOWED_FILE_EXT = {
     ".pdf", ".txt", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
     ".jpg", ".jpeg", ".png", ".gif", ".webp", ".mp4", ".mov", ".mp3", ".wav", ".zip",
@@ -79,11 +124,22 @@ def init_db():
             CREATE TABLE IF NOT EXISTS sh_users(
                 id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL, username TEXT NOT NULL,
                 password_hash TEXT NOT NULL, salt TEXT NOT NULL, full_name TEXT NOT NULL,
-                role TEXT NOT NULL, position TEXT NOT NULL, active INTEGER DEFAULT 1,
+                email TEXT DEFAULT '', role TEXT NOT NULL, position TEXT NOT NULL, active INTEGER DEFAULT 1,
                 created_at TEXT, UNIQUE(school_id, username));
             CREATE TABLE IF NOT EXISTS sh_sessions(
                 id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, token_hash TEXT UNIQUE NOT NULL,
                 expires_at REAL NOT NULL, created_at TEXT);
+            CREATE TABLE IF NOT EXISTS sh_user_permissions(
+                id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+                permission TEXT NOT NULL, granted_by INTEGER, created_at TEXT,
+                UNIQUE(school_id, user_id, permission));
+            CREATE TABLE IF NOT EXISTS sh_login_attempts(
+                identifier TEXT PRIMARY KEY, window_start REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+                locked_until REAL NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS sh_password_resets(
+                id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+                token_hash TEXT UNIQUE NOT NULL, expires_at REAL NOT NULL, used_at TEXT,
+                created_at TEXT, created_by INTEGER);
             CREATE TABLE IF NOT EXISTS sh_classes(
                 id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL, name TEXT NOT NULL,
                 class_teacher_id INTEGER, active INTEGER DEFAULT 1, created_at TEXT,
@@ -92,6 +148,22 @@ def init_db():
                 id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL, class_id INTEGER NOT NULL,
                 student_id INTEGER NOT NULL, active INTEGER DEFAULT 1, created_at TEXT,
                 UNIQUE(class_id, student_id));
+            CREATE TABLE IF NOT EXISTS sh_school_settings(
+                school_id INTEGER PRIMARY KEY, brand_name TEXT DEFAULT '', logo_url TEXT DEFAULT '',
+                primary_color TEXT DEFAULT '#4f46e5', academic_year TEXT DEFAULT '',
+                current_term TEXT DEFAULT '', timezone TEXT DEFAULT 'Africa/Nairobi',
+                updated_at TEXT, updated_by INTEGER);
+            CREATE TABLE IF NOT EXISTS sh_subjects(
+                id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL, name TEXT NOT NULL,
+                class_id INTEGER, active INTEGER DEFAULT 1, created_at TEXT);
+            CREATE TABLE IF NOT EXISTS sh_terms(
+                id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL, name TEXT NOT NULL,
+                academic_year TEXT NOT NULL, start_date TEXT DEFAULT '', end_date TEXT DEFAULT '',
+                active INTEGER DEFAULT 1, created_at TEXT);
+            CREATE TABLE IF NOT EXISTS sh_parent_links(
+                id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL, parent_id INTEGER NOT NULL,
+                student_id INTEGER NOT NULL, relationship TEXT DEFAULT 'Parent/Guardian',
+                active INTEGER DEFAULT 1, created_at TEXT, UNIQUE(parent_id, student_id));
             CREATE TABLE IF NOT EXISTS sh_teacher_assignments(
                 id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL, class_id INTEGER NOT NULL,
                 teacher_id INTEGER NOT NULL, subject TEXT NOT NULL,
@@ -99,6 +171,10 @@ def init_db():
             CREATE TABLE IF NOT EXISTS sh_timetables(
                 id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL, name TEXT NOT NULL,
                 status TEXT DEFAULT 'draft', created_by INTEGER, published_at TEXT, created_at TEXT);
+            CREATE TABLE IF NOT EXISTS sh_timetable_substitutions(
+                id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL, timetable_id INTEGER NOT NULL,
+                entry_id INTEGER NOT NULL, old_teacher_id INTEGER, new_teacher_id INTEGER NOT NULL,
+                reason TEXT DEFAULT '', created_by INTEGER, created_at TEXT);
             CREATE TABLE IF NOT EXISTS sh_timetable_entries(
                 id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL, timetable_id INTEGER NOT NULL,
                 class_id INTEGER NOT NULL, teacher_id INTEGER NOT NULL, subject TEXT NOT NULL,
@@ -114,7 +190,90 @@ def init_db():
                 student_id INTEGER NOT NULL, content TEXT DEFAULT '', file_name TEXT DEFAULT '',
                 file_path TEXT DEFAULT '', content_type TEXT DEFAULT '', file_size INTEGER DEFAULT 0,
                 status TEXT DEFAULT 'submitted', grade REAL, feedback TEXT DEFAULT '',
-                submitted_at TEXT, graded_at TEXT, graded_by INTEGER);
+                submitted_at TEXT, graded_at TEXT, graded_by INTEGER, late INTEGER DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS sh_submission_grade_events(
+                id INTEGER PRIMARY KEY, submission_id INTEGER NOT NULL, school_id INTEGER NOT NULL,
+                old_grade REAL, new_grade REAL, old_feedback TEXT DEFAULT '', new_feedback TEXT DEFAULT '',
+                edited_by INTEGER, reason TEXT DEFAULT '', created_at TEXT);
+            CREATE TABLE IF NOT EXISTS sh_submission_versions(
+                id INTEGER PRIMARY KEY, submission_id INTEGER NOT NULL, school_id INTEGER NOT NULL,
+                version INTEGER NOT NULL, content TEXT DEFAULT '', file_name TEXT DEFAULT '',
+                file_path TEXT DEFAULT '', content_type TEXT DEFAULT '', file_size INTEGER DEFAULT 0,
+                status TEXT DEFAULT 'submitted', grade REAL, feedback TEXT DEFAULT '', graded_at TEXT,
+                late INTEGER DEFAULT 0, submitted_at TEXT, created_at TEXT, UNIQUE(submission_id, version));
+            CREATE TABLE IF NOT EXISTS sh_school_mpesa(
+                school_id INTEGER PRIMARY KEY, environment TEXT DEFAULT 'sandbox', shortcode TEXT DEFAULT '',
+                till_number TEXT DEFAULT '', account_reference TEXT DEFAULT 'School Fees', public_url TEXT DEFAULT '',
+                consumer_key_encrypted TEXT DEFAULT '', consumer_secret_encrypted TEXT DEFAULT '',
+                passkey_encrypted TEXT DEFAULT '', callback_secret_encrypted TEXT DEFAULT '',
+                callback_token_hash TEXT DEFAULT '', callback_token_encrypted TEXT DEFAULT '',
+                updated_at TEXT, updated_by INTEGER);
+            CREATE TABLE IF NOT EXISTS sh_fee_structures(
+                id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL, name TEXT NOT NULL,
+                class_id INTEGER, term_id INTEGER DEFAULT 0, academic_year TEXT DEFAULT '',
+                amount REAL NOT NULL, due_date TEXT DEFAULT '', active INTEGER DEFAULT 1,
+                created_by INTEGER, created_at TEXT);
+            CREATE TABLE IF NOT EXISTS sh_invoices(
+                id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL, student_id INTEGER NOT NULL,
+                fee_structure_id INTEGER, invoice_number TEXT UNIQUE NOT NULL, description TEXT NOT NULL,
+                amount REAL NOT NULL, due_date TEXT DEFAULT '', status TEXT DEFAULT 'issued',
+                issued_by INTEGER, issued_at TEXT);
+            CREATE TABLE IF NOT EXISTS sh_invoice_items(
+                id INTEGER PRIMARY KEY, invoice_id INTEGER NOT NULL, description TEXT NOT NULL, amount REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS sh_payments(
+                id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL, invoice_id INTEGER NOT NULL,
+                student_id INTEGER NOT NULL, amount REAL NOT NULL, currency TEXT DEFAULT 'KES', phone TEXT NOT NULL,
+                reference TEXT NOT NULL, idempotency_key TEXT NOT NULL, checkout_request_id TEXT DEFAULT '',
+                merchant_request_id TEXT DEFAULT '', status TEXT DEFAULT 'pending', result_code TEXT DEFAULT '',
+                result_desc TEXT DEFAULT '', receipt_number TEXT DEFAULT '', paid_at TEXT, requested_by INTEGER,
+                created_at TEXT, updated_at TEXT, last_error TEXT DEFAULT '',
+                UNIQUE(school_id, idempotency_key));
+            CREATE TABLE IF NOT EXISTS sh_payment_events(
+                id INTEGER PRIMARY KEY, payment_id INTEGER NOT NULL, school_id INTEGER NOT NULL,
+                event_hash TEXT NOT NULL, event_type TEXT NOT NULL, result TEXT DEFAULT '', received_at TEXT,
+                UNIQUE(payment_id, event_hash));
+            CREATE TABLE IF NOT EXISTS sh_receipts(
+                id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL, payment_id INTEGER NOT NULL,
+                receipt_number TEXT NOT NULL, amount REAL NOT NULL, issued_at TEXT,
+                UNIQUE(school_id, receipt_number));
+            CREATE TABLE IF NOT EXISTS sh_finance_adjustments(
+                id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL, invoice_id INTEGER NOT NULL,
+                student_id INTEGER NOT NULL, kind TEXT NOT NULL, amount REAL NOT NULL,
+                reason TEXT NOT NULL, status TEXT DEFAULT 'approved', approved_by INTEGER,
+                provider_reference TEXT DEFAULT '', created_at TEXT);
+            CREATE INDEX IF NOT EXISTS idx_sh_payments_school ON sh_payments(school_id, status);
+            CREATE INDEX IF NOT EXISTS idx_sh_invoices_student ON sh_invoices(school_id, student_id);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_sh_payments_checkout ON sh_payments(school_id, checkout_request_id)
+                WHERE checkout_request_id IS NOT NULL AND checkout_request_id<>'';
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_sh_payments_reference ON sh_payments(school_id, reference);
+            CREATE TABLE IF NOT EXISTS sh_grading_schemes(
+                id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL, name TEXT NOT NULL,
+                pass_mark REAL DEFAULT 50, bands TEXT NOT NULL DEFAULT '[]', active INTEGER DEFAULT 1,
+                created_by INTEGER, created_at TEXT);
+            CREATE TABLE IF NOT EXISTS sh_exams(
+                id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL, class_id INTEGER NOT NULL,
+                term_id INTEGER DEFAULT 0, academic_year TEXT DEFAULT '', subject TEXT NOT NULL,
+                title TEXT NOT NULL, exam_date TEXT NOT NULL, start_time TEXT DEFAULT '', end_time TEXT DEFAULT '',
+                room TEXT DEFAULT '', max_marks REAL NOT NULL, grading_scheme_id INTEGER,
+                status TEXT DEFAULT 'draft', created_by INTEGER, created_at TEXT, published_at TEXT);
+            CREATE TABLE IF NOT EXISTS sh_exam_results(
+                id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL, exam_id INTEGER NOT NULL,
+                student_id INTEGER NOT NULL, marks REAL, grade TEXT DEFAULT '', feedback TEXT DEFAULT '',
+                approved INTEGER DEFAULT 0, approved_by INTEGER, approved_at TEXT, updated_at TEXT,
+                UNIQUE(exam_id, student_id));
+            CREATE TABLE IF NOT EXISTS sh_mark_edit_history(
+                id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL, result_type TEXT NOT NULL,
+                result_id INTEGER NOT NULL, old_marks REAL, new_marks REAL, old_grade TEXT DEFAULT '',
+                new_grade TEXT DEFAULT '', reason TEXT DEFAULT '', edited_by INTEGER, created_at TEXT);
+            CREATE TABLE IF NOT EXISTS sh_report_cards(
+                id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL, student_id INTEGER NOT NULL,
+                term_id INTEGER NOT NULL DEFAULT 0, academic_year TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1,
+                status TEXT DEFAULT 'draft', generated_by INTEGER, generated_at TEXT, published_at TEXT,
+                UNIQUE(school_id, student_id, term_id, academic_year, version));
+            CREATE TABLE IF NOT EXISTS sh_report_card_entries(
+                id INTEGER PRIMARY KEY, report_card_id INTEGER NOT NULL, exam_id INTEGER NOT NULL,
+                subject TEXT NOT NULL, marks REAL NOT NULL, max_marks REAL NOT NULL,
+                grade TEXT DEFAULT '', feedback TEXT DEFAULT '', approved INTEGER DEFAULT 1);
             CREATE TABLE IF NOT EXISTS sh_announcements(
                 id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL, author_id INTEGER,
                 title TEXT NOT NULL, body TEXT NOT NULL, audience TEXT DEFAULT 'all',
@@ -163,10 +322,68 @@ def init_db():
         school_columns = {r[1] for r in c.execute("PRAGMA table_info(sh_schools)")}
         if "aurascan_sync_enabled" not in school_columns:
             c.execute("ALTER TABLE sh_schools ADD COLUMN aurascan_sync_enabled INTEGER DEFAULT 0")
+        user_columns = {r[1] for r in c.execute("PRAGMA table_info(sh_users)")}
+        if "email" not in user_columns:
+            c.execute("ALTER TABLE sh_users ADD COLUMN email TEXT DEFAULT ''")
+        mpesa_columns = {r[1] for r in c.execute("PRAGMA table_info(sh_school_mpesa)")}
+        if "callback_token_encrypted" not in mpesa_columns:
+            c.execute("ALTER TABLE sh_school_mpesa ADD COLUMN callback_token_encrypted TEXT DEFAULT ''")
+        submission_columns = {r[1] for r in c.execute("PRAGMA table_info(sh_submissions)")}
+        if "late" not in submission_columns:
+            c.execute("ALTER TABLE sh_submissions ADD COLUMN late INTEGER DEFAULT 0")
+        version_columns = {r[1] for r in c.execute("PRAGMA table_info(sh_submission_versions)")}
+        if "late" not in version_columns:
+            c.execute("ALTER TABLE sh_submission_versions ADD COLUMN late INTEGER DEFAULT 0")
 
 
 def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _vault():
+    from cryptography.fernet import Fernet, InvalidToken
+    key = os.environ.get("SCHOOL_HUB_SECRET_KEY", "").strip()
+    if not key:
+        key_path = core.DATA / "school-hub-vault.key"
+        if key_path.exists():
+            key = key_path.read_text(encoding="utf-8").strip()
+        else:
+            key = Fernet.generate_key().decode()
+            fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle: handle.write(key)
+    try:
+        return Fernet(key.encode())
+    except (ValueError, TypeError) as error:
+        raise HTTPException(503, "SCHOOL_HUB_SECRET_KEY is not a valid Fernet key") from error
+
+
+def _seal_secret(value: str) -> str:
+    return _vault().encrypt(str(value or "").encode()).decode()
+
+
+def _open_secret(value: str) -> str:
+    if not value: return ""
+    from cryptography.fernet import InvalidToken
+    try: return _vault().decrypt(value.encode()).decode()
+    except (InvalidToken, ValueError, TypeError) as error:
+        raise HTTPException(503, "A stored school secret cannot be decrypted; check the vault key backup") from error
+
+
+def _mpesa_row(c, school_id: int):
+    return c.execute("SELECT * FROM sh_school_mpesa WHERE school_id=?", (school_id,)).fetchone()
+
+
+def _mpesa_client(c, school_id: int) -> DarajaClient:
+    row = _mpesa_row(c, school_id)
+    if not row: raise HTTPException(503, "M-Pesa is not configured for this school")
+    try:
+        return DarajaClient(
+            environment=row["environment"], consumer_key=_open_secret(row["consumer_key_encrypted"]),
+            consumer_secret=_open_secret(row["consumer_secret_encrypted"]), shortcode=row["shortcode"],
+            passkey=_open_secret(row["passkey_encrypted"]),
+        )
+    except (ValueError, DarajaError) as error:
+        raise HTTPException(503, str(error)) from error
 
 
 def _public_user(row) -> dict:
@@ -199,14 +416,23 @@ def _user_for_token(raw: str):
                WHERE ss.token_hash=? AND ss.expires_at>? AND u.active=1 AND s.active=1""",
             (_hash_token(raw), time.time()),
         ).fetchone()
-    return _public_user(row) if row else None
+    if not row:
+        return None
+    user = _public_user(row)
+    with core.db() as c:
+        user["permissions"] = [r[0] for r in c.execute(
+            "SELECT permission FROM sh_user_permissions WHERE school_id=? AND user_id=?", (user["school_id"], user["id"]),
+        )]
+    return user
 
 
 def _request_token(request: Request) -> str:
     auth = request.headers.get("authorization", "")
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
-    return (request.headers.get("x-auth-token") or request.query_params.get("token") or "").strip()
+    # Never accept session credentials in ordinary HTTP query strings: protected
+    # files and API responses must not leak them into proxy/access logs.
+    return (request.headers.get("x-auth-token") or "").strip()
 
 
 def school_user(request: Request):
@@ -223,6 +449,33 @@ def _new_session(c, user_id: int) -> str:
         (user_id, _hash_token(raw), time.time() + 7 * 86400, core.now_iso()),
     )
     return raw
+
+
+def _login_locked(c, identifier: str) -> bool:
+    row = c.execute("SELECT * FROM sh_login_attempts WHERE identifier=?", (identifier,)).fetchone()
+    now = time.time()
+    if not row:
+        return False
+    if row["locked_until"] > now:
+        return True
+    if row["locked_until"] or now - row["window_start"] > 300:
+        c.execute("DELETE FROM sh_login_attempts WHERE identifier=?", (identifier,))
+    return False
+
+
+def _record_login_failure(c, identifier: str):
+    now = time.time()
+    row = c.execute("SELECT * FROM sh_login_attempts WHERE identifier=?", (identifier,)).fetchone()
+    if not row or now - row["window_start"] > 300 or row["locked_until"]:
+        c.execute(
+            "INSERT INTO sh_login_attempts(identifier,window_start,attempts,locked_until) VALUES(?,?,?,?) "
+            "ON CONFLICT(identifier) DO UPDATE SET window_start=excluded.window_start,attempts=1,locked_until=0",
+            (identifier, now, 1, 0),
+        )
+        return
+    attempts = row["attempts"] + 1
+    locked = now + 300 if attempts >= 10 else 0
+    c.execute("UPDATE sh_login_attempts SET attempts=?,locked_until=? WHERE identifier=?", (attempts, locked, identifier))
 
 
 def _password_ok(value: str) -> bool:
@@ -361,8 +614,29 @@ def _can_manage_all(user: dict) -> bool:
     return user["role"] in MANAGE_ALL
 
 
+def _has_permission(user: dict, permission: str) -> bool:
+    if permission not in CUSTOM_PERMISSIONS:
+        return False
+    # Students and parents must not become staff managers by retaining an old
+    # grant after a role change (or by inserting a grant directly in the DB).
+    if user["role"] == "student" or user["role"] in PARENT_ROLES:
+        return False
+    if permission in user.get("permissions", []):
+        return True
+    return permission in ROLE_PERMISSIONS.get(user["role"], frozenset())
+
+
+def _can_grant_permissions(user: dict) -> bool:
+    return user["role"] in {"school_admin", "principal"}
+
+
+def _is_privileged_position(role: str) -> bool:
+    """Positions whose creation or delegation needs administrator approval."""
+    return role in LEADERSHIP or role in {"custom_admin", "custom"}
+
+
 def _can_manage_users(user: dict) -> bool:
-    return _can_manage_all(user)
+    return _can_manage_all(user) or _has_permission(user, "manage_users")
 
 
 def _class_row(c, school_id: int, class_id: int):
@@ -390,6 +664,16 @@ def _enrolled(c, school_id: int, class_id: int, student_id: int) -> bool:
     ).fetchone())
 
 
+def _linked_student_ids(c, school_id: int, parent_id: int, active_only: bool = True) -> set[int]:
+    sql = """SELECT l.student_id FROM sh_parent_links l
+             JOIN sh_users u ON u.id=l.student_id AND u.school_id=l.school_id
+             WHERE l.school_id=? AND l.parent_id=? AND u.active=1 AND u.role='student'"""
+    args = [school_id, parent_id]
+    if active_only:
+        sql += " AND l.active=1"
+    return {int(r[0]) for r in c.execute(sql, args)}
+
+
 def _assigned(c, school_id: int, class_id: int, teacher_id: int) -> bool:
     return bool(c.execute(
         "SELECT 1 FROM sh_teacher_assignments WHERE school_id=? AND class_id=? AND teacher_id=? AND active=1",
@@ -401,22 +685,83 @@ def _assigned(c, school_id: int, class_id: int, teacher_id: int) -> bool:
 
 
 def _can_view_class(c, user: dict, class_id: int) -> bool:
-    if _is_leadership(user):
+    if _can_manage_all(user) or any(_has_permission(user, p) for p in ("view_all", "manage_users", "manage_classes", "manage_timetable", "manage_reports", "manage_grading")):
         return True
     if user["role"] == "student":
         return _enrolled(c, user["school_id"], class_id, user["id"])
+    if user["role"] in PARENT_ROLES:
+        return any(_enrolled(c, user["school_id"], class_id, sid) for sid in _linked_student_ids(c, user["school_id"], user["id"]))
     return _assigned(c, user["school_id"], class_id, user["id"])
 
 
 def _can_manage_class(c, user: dict, class_id: int) -> bool:
-    if _can_manage_all(user):
+    if _can_manage_all(user) or _has_permission(user, "manage_classes"):
         return True
     return user["role"] in TEACHER_ROLES and _assigned(c, user["school_id"], class_id, user["id"])
 
 
+def _can_manage_class_admin(user: dict) -> bool:
+    return _can_manage_all(user) or _has_permission(user, "manage_classes")
+
+
+def _can_enroll_in_class(c, user: dict, class_id: int) -> bool:
+    return _can_manage_all(user) or _has_permission(user, "manage_users") or _can_manage_class(c, user, class_id)
+
+
+def _is_teaching_staff(role: str) -> bool:
+    # Parents and students are never valid lesson teachers, even if a custom
+    # position was accidentally allocated to them in an older database.
+    return role not in {"student", *PARENT_ROLES} and role in {
+        *TEACHER_ROLES, *LEADERSHIP, "staff", "custom", "custom_admin",
+    }
+
+
+def _teacher_has_assigned_class(c, user: dict) -> bool:
+    if user["role"] not in TEACHER_ROLES:
+        return False
+    return bool(c.execute(
+        """SELECT 1 FROM sh_teacher_assignments WHERE school_id=? AND teacher_id=? AND active=1
+           UNION SELECT id FROM sh_classes WHERE school_id=? AND class_teacher_id=? AND active=1 LIMIT 1""",
+        (user["school_id"], user["id"], user["school_id"], user["id"]),
+    ).fetchone())
+
+
+def _can_manage_grading(c, user: dict, class_id: int | None = None) -> bool:
+    if user["role"] == "student" or user["role"] in PARENT_ROLES:
+        return False
+    if _can_manage_all(user) or _has_permission(user, "manage_grading"):
+        return True
+    if class_id is not None:
+        return user["role"] in TEACHER_ROLES and _assigned(c, user["school_id"], class_id, user["id"])
+    return _teacher_has_assigned_class(c, user)
+
+
+def _can_manage_report_results(c, user: dict, results) -> bool:
+    """Check grading authority for every exam represented by a report snapshot."""
+    if _can_manage_all(user) or _has_permission(user, "manage_grading"):
+        return True
+    if not results:
+        return False
+    for result in results:
+        exam = c.execute(
+            "SELECT class_id FROM sh_exams WHERE id=? AND school_id=?",
+            (result["exam_id"], user["school_id"]),
+        ).fetchone()
+        if not exam or not _can_manage_grading(c, user, exam["class_id"]):
+            return False
+    return True
+
+
 def _visible_class_ids(c, user: dict) -> list[int]:
-    if _is_leadership(user):
+    if _is_leadership(user) or any(_has_permission(user, p) for p in ("view_all", "manage_users", "manage_classes", "manage_timetable", "manage_reports", "manage_grading")):
         return [r[0] for r in c.execute("SELECT id FROM sh_classes WHERE school_id=? AND active=1", (user["school_id"],))]
+    if user["role"] in PARENT_ROLES:
+        return [r[0] for r in c.execute(
+            """SELECT DISTINCT e.class_id FROM sh_parent_links l
+               JOIN sh_enrollments e ON e.student_id=l.student_id AND e.school_id=l.school_id
+               WHERE l.school_id=? AND l.parent_id=? AND l.active=1 AND e.active=1""",
+            (user["school_id"], user["id"]),
+        )]
     if user["role"] == "student":
         return [r[0] for r in c.execute(
             "SELECT class_id FROM sh_enrollments WHERE school_id=? AND student_id=? AND active=1",
@@ -455,9 +800,9 @@ def _audience_visible(user: dict, audience: str, class_id=None, visible_class_id
     if audience == "all":
         return True
     if audience == "teachers":
-        return user["role"] != "student"
+        return user["role"] != "student" and user["role"] not in PARENT_ROLES
     if audience == "students":
-        return user["role"] == "student"
+        return user["role"] == "student" or user["role"] in PARENT_ROLES
     if audience == "class":
         return class_id in (visible_class_ids or [])
     return False
@@ -467,16 +812,32 @@ def _target_user_ids(c, school_id: int, audience: str, class_id=None) -> list[in
     if audience == "all":
         return [r[0] for r in c.execute("SELECT id FROM sh_users WHERE school_id=? AND active=1", (school_id,))]
     if audience == "teachers":
-        return [r[0] for r in c.execute("SELECT id FROM sh_users WHERE school_id=? AND active=1 AND role<>'student'", (school_id,))]
-    if audience == "students":
-        return [r[0] for r in c.execute("SELECT id FROM sh_users WHERE school_id=? AND active=1 AND role='student'", (school_id,))]
-    if audience == "class" and class_id:
         return [r[0] for r in c.execute(
-            "SELECT student_id AS id FROM sh_enrollments WHERE school_id=? AND class_id=? AND active=1 "
-            "UNION SELECT teacher_id AS id FROM sh_teacher_assignments WHERE school_id=? AND class_id=? AND active=1",
-            (school_id, class_id, school_id, class_id),
+            "SELECT id FROM sh_users WHERE school_id=? AND active=1 AND role<>'student' AND role NOT IN ('parent','guardian')",
+            (school_id,),
         )]
-    return []
+    if audience not in {"students", "class"}:
+        return []
+    if audience == "students":
+        ids = {int(r[0]) for r in c.execute(
+            "SELECT id FROM sh_users WHERE school_id=? AND active=1 AND role='student'", (school_id,),
+        )}
+    else:
+        if not class_id:
+            return []
+        ids = {int(r[0]) for r in c.execute(
+            """SELECT student_id AS id FROM sh_enrollments WHERE school_id=? AND class_id=? AND active=1
+               UNION SELECT teacher_id AS id FROM sh_teacher_assignments WHERE school_id=? AND class_id=? AND active=1
+               UNION SELECT class_teacher_id AS id FROM sh_classes WHERE school_id=? AND id=? AND class_teacher_id IS NOT NULL""",
+            (school_id, class_id, school_id, class_id, school_id, class_id),
+        )}
+    if ids:
+        marks = ",".join("?" for _ in ids)
+        ids.update(int(r[0]) for r in c.execute(
+            f"SELECT parent_id FROM sh_parent_links WHERE school_id=? AND active=1 AND student_id IN ({marks})",
+            [school_id, *sorted(ids)],
+        ))
+    return sorted(ids)
 
 
 def _sync_aura_person(c, user_row, class_name: str = "", attendance: Optional[dict] = None):
@@ -597,10 +958,11 @@ def _validate_entries(c, school_id: int, entries) -> list[dict]:
             raise HTTPException(400, "Each timetable entry needs a class, teacher and weekday")
         _class_row(c, school_id, class_id)
         teacher = _user_row(c, school_id, teacher_id)
-        if teacher["role"] == "student":
-            raise HTTPException(400, "A student cannot be assigned to teach")
+        if not _is_teaching_staff(teacher["role"]):
+            raise HTTPException(400, "Choose an active staff member as the teacher")
         start, end = str(item.get("start", "")), str(item.get("end", ""))
-        if not re.fullmatch(r"\d{2}:\d{2}", start) or not re.fullmatch(r"\d{2}:\d{2}", end) or end <= start:
+        time_pattern = r"(?:[01]\d|2[0-3]):[0-5]\d"
+        if not re.fullmatch(time_pattern, start) or not re.fullmatch(time_pattern, end) or end <= start:
             raise HTTPException(400, "Use valid 24-hour times, with end after start")
         if not 0 <= weekday <= 6:
             raise HTTPException(400, "Weekday must be between 0 and 6")
@@ -614,6 +976,202 @@ def _validate_entries(c, school_id: int, entries) -> list[dict]:
     return clean
 
 
+def _entries_overlap(a, b) -> bool:
+    return int(a["weekday"]) == int(b["weekday"]) and a["start"] < b["end"] and a["end"] > b["start"]
+
+
+def _timetable_conflicts(c, school_id: int, entries: list[dict], timetable_id=None,
+                         include_published: bool = False, exclude_timetable_ids=None) -> list[dict]:
+    """Return teacher, class and room clashes without modifying the timetable."""
+    conflicts = []
+    seen = set()
+    excluded = {int(x) for x in (exclude_timetable_ids or [])}
+
+    def add(kind: str, message: str, entry_ids):
+        key = (kind, message, tuple(sorted(str(x) for x in entry_ids if x is not None)))
+        if key not in seen:
+            seen.add(key)
+            conflicts.append({"kind": kind, "message": message, "entry_ids": [x for x in entry_ids if x is not None]})
+
+    for i, entry in enumerate(entries):
+        for j in range(i + 1, len(entries)):
+            other = entries[j]
+            if not _entries_overlap(entry, other):
+                continue
+            ids = [entry.get("id", f"new:{i}"), other.get("id", f"new:{j}")]
+            if entry["teacher_id"] == other["teacher_id"]:
+                add("teacher", f"Teacher is allocated to overlapping lessons (entries {ids[0]} and {ids[1]})", ids)
+            if entry["class_id"] == other["class_id"]:
+                add("class", f"Class has overlapping lessons (entries {ids[0]} and {ids[1]})", ids)
+            if entry.get("room") and entry.get("room") == other.get("room"):
+                add("room", f"Room {entry['room']} is double-booked (entries {ids[0]} and {ids[1]})", ids)
+    if include_published:
+        for i, entry in enumerate(entries):
+            sql = """SELECT x.* FROM sh_timetable_entries x JOIN sh_timetables t ON t.id=x.timetable_id
+                     WHERE x.school_id=? AND t.status='published' AND t.id<>?"""
+            args = [school_id, timetable_id or -1]
+            if excluded:
+                sql += f" AND t.id NOT IN ({','.join('?' for _ in excluded)})"
+                args.extend(sorted(excluded))
+            rows = c.execute(sql, args).fetchall()
+            for other_row in rows:
+                other = dict(other_row)
+                if not _entries_overlap(entry, other):
+                    continue
+                ids = [entry.get("id", f"new:{i}"), other["id"]]
+                if entry["teacher_id"] == other["teacher_id"]:
+                    add("teacher", f"Teacher conflicts with a published timetable (entries {ids[0]} and {ids[1]})", ids)
+                if entry["class_id"] == other["class_id"]:
+                    add("class", f"Class conflicts with a published timetable (entries {ids[0]} and {ids[1]})", ids)
+                if entry.get("room") and entry.get("room") == other.get("room"):
+                    add("room", f"Room conflicts with a published timetable (entries {ids[0]} and {ids[1]})", ids)
+    return conflicts
+
+
+def _safe_upload(raw: bytes, extension: str, declared_type: str = "") -> str:
+    """Validate the actual bytes, not just a browser-supplied filename/MIME type."""
+    if not raw or len(raw) > MAX_UPLOAD:
+        raise HTTPException(400 if not raw else 413, "Files must be between 1 byte and 8 MB")
+    signatures = {
+        ".pdf": (b"%PDF-", 0), ".jpg": (b"\xff\xd8\xff", 0), ".jpeg": (b"\xff\xd8\xff", 0),
+        ".png": (b"\x89PNG\r\n\x1a\n", 0), ".gif": (b"GIF8", 0), ".webp": (b"RIFF", 0),
+        ".zip": (b"PK\x03\x04", 0), ".docx": (b"PK\x03\x04", 0), ".xlsx": (b"PK\x03\x04", 0),
+        ".pptx": (b"PK\x03\x04", 0), ".mp4": (b"ftyp", 4), ".mov": (b"ftyp", 4),
+        ".mp3": (b"ID3", 0), ".wav": (b"RIFF", 0),
+    }
+    if extension in signatures:
+        marker, offset = signatures[extension]
+        if len(raw) < offset + len(marker) or raw[offset:offset + len(marker)] != marker:
+            raise HTTPException(400, "The file contents do not match its extension")
+        if extension == ".webp" and raw[8:12] != b"WEBP":
+            raise HTTPException(400, "The WebP file is invalid")
+        if extension == ".wav" and raw[8:12] != b"WAVE":
+            raise HTTPException(400, "The WAV file is invalid")
+    if extension in {".txt", ".doc", ".xls", ".ppt"} and b"\x00" in raw[:8192] and extension == ".txt":
+        raise HTTPException(400, "Text uploads cannot contain binary data")
+    # Never reflect an arbitrary browser MIME type into a protected response.
+    mime = {
+        ".pdf": "application/pdf", ".txt": "text/plain", ".doc": "application/msword",
+        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".xls": "application/vnd.ms-excel", ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".ppt": "application/vnd.ms-powerpoint", ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".gif": "image/gif", ".webp": "image/webp",
+        ".mp4": "video/mp4", ".mov": "video/quicktime", ".mp3": "audio/mpeg", ".wav": "audio/wav", ".zip": "application/zip",
+    }
+    return mime.get(extension, "application/octet-stream")
+
+
+def _student_and_parent_ids(c, school_id: int, class_id: int) -> list[int]:
+    ids = {int(r[0]) for r in c.execute(
+        "SELECT student_id FROM sh_enrollments WHERE school_id=? AND class_id=? AND active=1", (school_id, class_id),
+    )}
+    if ids:
+        marks = ",".join("?" for _ in ids)
+        ids.update(int(r[0]) for r in c.execute(
+            f"SELECT parent_id FROM sh_parent_links WHERE school_id=? AND active=1 AND student_id IN ({marks})",
+            [school_id, *sorted(ids)],
+        ))
+    return sorted(ids)
+
+
+def _submission_is_late(assignment, submitted_at: str = "") -> bool:
+    due = str(assignment["due_date"] or "").strip()
+    if not due:
+        return False
+    try:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", due):
+            deadline = datetime.combine(date.fromisoformat(due) + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc)
+        else:
+            deadline = datetime.fromisoformat(due.replace("Z", "+00:00"))
+            if deadline.tzinfo is None:
+                deadline = deadline.replace(tzinfo=timezone.utc)
+        current = datetime.fromisoformat(submitted_at) if submitted_at else datetime.now(timezone.utc)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        return current > deadline
+    except (ValueError, TypeError):
+        return False
+
+
+DEFAULT_GRADING_BANDS = [
+    {"min": 80, "max": 100, "grade": "A"}, {"min": 65, "max": 79.99, "grade": "B"},
+    {"min": 50, "max": 64.99, "grade": "C"}, {"min": 0, "max": 49.99, "grade": "D"},
+]
+
+
+def _clean_grading_bands(raw) -> list[dict]:
+    if isinstance(raw, str):
+        try: raw = json.loads(raw)
+        except (TypeError, ValueError): raise HTTPException(400, "Grading bands must be valid JSON")
+    if not isinstance(raw, list) or not raw:
+        raise HTTPException(400, "At least one grading band is required")
+    bands = []
+    for item in raw:
+        try:
+            low, high = float(item["min"]), float(item["max"])
+            grade = str(item["grade"]).strip()[:20]
+            if not grade or not (0 <= low <= high <= 100) or low != low or high != high:
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            raise HTTPException(400, "Each grading band needs numeric min/max values from 0 to 100 and a grade")
+        bands.append({"min": low, "max": high, "grade": grade})
+    bands.sort(key=lambda x: x["min"])
+    for previous, current in zip(bands, bands[1:]):
+        if current["min"] <= previous["max"]:
+            raise HTTPException(400, "Grading bands cannot overlap")
+    return bands
+
+
+def _grading_scheme(c, school_id: int, scheme_id=None) -> dict:
+    if scheme_id:
+        row = c.execute("SELECT * FROM sh_grading_schemes WHERE id=? AND school_id=? AND active=1", (scheme_id, school_id)).fetchone()
+        if not row: raise HTTPException(404, "Grading scheme not found")
+        result = dict(row); result["bands"] = json.loads(result["bands"] or "[]")
+        return result
+    row = c.execute("SELECT * FROM sh_grading_schemes WHERE school_id=? AND active=1 ORDER BY id LIMIT 1", (school_id,)).fetchone()
+    if row:
+        result = dict(row); result["bands"] = json.loads(result["bands"] or "[]")
+        return result
+    return {"id": None, "school_id": school_id, "name": "Default", "pass_mark": 50, "bands": DEFAULT_GRADING_BANDS}
+
+
+def _grade_for_marks(marks: float, max_marks: float, scheme: dict) -> str:
+    percentage = (float(marks) / float(max_marks)) * 100 if max_marks else 0
+    for band in scheme["bands"]:
+        if band["min"] <= percentage <= band["max"]:
+            return band["grade"]
+    return "Fail" if percentage < float(scheme["pass_mark"]) else "Pass"
+
+
+def _can_approve_marks(c, user: dict, class_id: int) -> bool:
+    return _can_manage_grading(c, user, class_id)
+
+
+def _can_access_student_records(c, user: dict, student_id: int) -> bool:
+    if user["role"] == "student":
+        return user["id"] == student_id
+    if user["role"] in PARENT_ROLES:
+        return student_id in _linked_student_ids(c, user["school_id"], user["id"])
+    if _is_leadership(user) or any(_has_permission(user, p) for p in ("view_all", "manage_reports", "manage_users", "manage_classes", "manage_grading")):
+        return True
+    return bool(c.execute(
+        """SELECT 1 FROM sh_enrollments e WHERE e.school_id=? AND e.student_id=? AND e.active=1
+           AND (EXISTS(SELECT 1 FROM sh_teacher_assignments t WHERE t.school_id=e.school_id AND t.class_id=e.class_id
+                       AND t.teacher_id=? AND t.active=1)
+                OR EXISTS(SELECT 1 FROM sh_classes cl WHERE cl.school_id=e.school_id AND cl.id=e.class_id
+                          AND cl.class_teacher_id=? AND cl.active=1))""",
+        (user["school_id"], student_id, user["id"], user["id"]),
+    ).fetchone())
+
+
+def _exam_row(c, user: dict, exam_id: int):
+    row = c.execute("SELECT * FROM sh_exams WHERE id=? AND school_id=?", (exam_id, user["school_id"])).fetchone()
+    if not row: raise HTTPException(404, "Exam not found")
+    if not _can_view_class(c, user, row["class_id"]):
+        raise HTTPException(403, "You do not have access to this exam")
+    return row
+
+
 def _submission_access(c, user: dict, submission_id: int):
     row = c.execute(
         """SELECT s.*, a.class_id, a.teacher_id, a.title, a.max_points, a.school_id AS assignment_school_id
@@ -625,9 +1183,56 @@ def _submission_access(c, user: dict, submission_id: int):
     if user["role"] == "student":
         if row["student_id"] != user["id"]:
             raise HTTPException(403, "You can only open your own submission")
+    elif user["role"] in PARENT_ROLES:
+        if row["student_id"] not in _linked_student_ids(c, user["school_id"], user["id"]):
+            raise HTTPException(403, "You can only open submissions for your linked children")
     elif not _can_manage_all(user) and not _can_view_class(c, user, row["class_id"]):
         raise HTTPException(403, "You do not have access to this class")
     return row
+
+
+def _submission_file_response(submission):
+    if not submission["file_path"]:
+        raise HTTPException(404, "No file attached")
+    path = (UPLOAD_DIR / Path(submission["file_path"]).name).resolve()
+    if UPLOAD_DIR.resolve() not in path.parents or not path.is_file():
+        raise HTTPException(404, "File not found")
+    allowed_types = {"application/pdf", "text/plain", "image/jpeg", "image/png", "image/gif", "image/webp",
+                     "video/mp4", "video/quicktime", "audio/mpeg", "audio/wav", "application/zip",
+                     "application/msword", "application/vnd.ms-excel", "application/vnd.ms-powerpoint",
+                     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                     "application/vnd.openxmlformats-officedocument.presentationml.presentation"}
+    media_type = submission["content_type"] if submission["content_type"] in allowed_types else "application/octet-stream"
+    return FileResponse(path, filename=submission["file_name"] or path.name, media_type=media_type,
+                        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"})
+
+
+def _webrtc_ice_servers() -> list[dict]:
+    raw = os.environ.get("SCHOOL_HUB_ICE_SERVERS") or os.environ.get("WEBRTC_ICE_SERVERS") or ""
+    servers = []
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if not isinstance(parsed, list): raise ValueError
+            for item in parsed:
+                if not isinstance(item, dict) or not item.get("urls"): continue
+                clean = {"urls": item["urls"]}
+                for key in ("username", "credential"):
+                    if item.get(key) is not None: clean[key] = str(item[key])
+                servers.append(clean)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            raise HTTPException(503, "SCHOOL_HUB_ICE_SERVERS must be a valid JSON list")
+    else:
+        stun = [x.strip() for x in os.environ.get("STUN_URLS", "").split(",") if x.strip()]
+        turn = [x.strip() for x in os.environ.get("TURN_URLS", "").split(",") if x.strip()]
+        if stun: servers.append({"urls": stun})
+        if turn:
+            server = {"urls": turn}
+            if os.environ.get("TURN_USERNAME"): server["username"] = os.environ["TURN_USERNAME"]
+            if os.environ.get("TURN_CREDENTIAL"): server["credential"] = os.environ["TURN_CREDENTIAL"]
+            servers.append(server)
+    return servers
 
 
 def _request_dict(c, row) -> dict:
@@ -641,6 +1246,59 @@ def _request_dict(c, row) -> dict:
 
 
 # --------------------------------------------------------------------- public auth
+def _issue_password_reset(c, school_id: int, user_id: int, actor_id=None) -> str:
+    raw = secrets.token_urlsafe(36)
+    # Only the newest recovery link remains usable; older links cannot be used
+    # to reset the password again after a new request or administrator action.
+    c.execute(
+        "UPDATE sh_password_resets SET used_at=? WHERE school_id=? AND user_id=? AND used_at IS NULL",
+        (core.now_iso(), school_id, user_id),
+    )
+    c.execute(
+        """INSERT INTO sh_password_resets(school_id,user_id,token_hash,expires_at,used_at,created_at,created_by)
+           VALUES(?,?,?,?,NULL,?,?)""",
+        (school_id, user_id, _hash_token(raw), time.time() + 3600, core.now_iso(), actor_id),
+    )
+    return raw
+
+
+def _recovery_url(request: Request, raw: str) -> str:
+    public_url = os.environ.get("SCHOOL_HUB_PUBLIC_URL", "").strip().rstrip("/")
+    if not public_url:
+        public_url = str(request.base_url).rstrip("/")
+    if not public_url.startswith("https://") and not public_url.startswith(("http://localhost", "http://127.0.0.1")):
+        raise HTTPException(503, "Set SCHOOL_HUB_PUBLIC_URL to an HTTPS address before sending recovery email")
+    return f"{public_url}/school-hub#recover={raw}"
+
+
+def _send_recovery_email(request: Request, school, account, raw: str):
+    host = os.environ.get("SCHOOL_HUB_SMTP_HOST", "").strip()
+    sender = os.environ.get("SCHOOL_HUB_SMTP_FROM", "").strip()
+    if not host or not sender:
+        raise HTTPException(503, "Password recovery email is not configured")
+    url = _recovery_url(request, raw)
+    message = EmailMessage()
+    message["Subject"] = f"{school['name']} password recovery"
+    message["From"] = sender
+    recipient = account["email"] or os.environ.get("SCHOOL_HUB_RECOVERY_EMAIL", "")
+    if not recipient or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", recipient):
+        raise HTTPException(503, "The account has no valid recovery email address")
+    message["To"] = recipient
+    message.set_content(
+        f"Hello {account['full_name']},\n\nUse this single-use link within one hour to reset your School Hub password:\n{url}\n\n"
+        "If you did not request this, contact your school administrator. Existing sessions will be revoked after a successful reset.\n"
+    )
+    port = int(os.environ.get("SCHOOL_HUB_SMTP_PORT", "587"))
+    username = os.environ.get("SCHOOL_HUB_SMTP_USERNAME", "")
+    password = os.environ.get("SCHOOL_HUB_SMTP_PASSWORD", "")
+    with smtplib.SMTP(host, port, timeout=15) as smtp:
+        if os.environ.get("SCHOOL_HUB_SMTP_TLS", "1") == "1":
+            smtp.starttls()
+        if username:
+            smtp.login(username, password)
+        smtp.send_message(message)
+
+
 @router.get("/health")
 def health():
     return {"ok": True, "service": "school-hub"}
@@ -665,10 +1323,10 @@ def register_school(payload: dict = Body(...)):
         ).lastrowid
         salt = secrets.token_hex(16)
         user_id = c.execute(
-            """INSERT INTO sh_users(school_id,username,password_hash,salt,full_name,role,position,created_at)
-               VALUES(?,?,?,?,?,?,?,?)""",
+            """INSERT INTO sh_users(school_id,username,password_hash,salt,full_name,email,role,position,created_at)
+               VALUES(?,?,?,?,?,?,?,?,?)""",
             (school_id, username, core.hash_pw(password, salt), salt, admin_name[:120],
-             "school_admin", "School Administrator", core.now_iso()),
+             str(payload.get("email") or "").strip()[:160], "school_admin", "School Administrator", core.now_iso()),
         ).lastrowid
         token = _new_session(c, user_id)
         _audit(c, {"school_id": school_id, "id": user_id}, "School registered", name)
@@ -682,18 +1340,107 @@ def login(payload: dict = Body(...)):
     slug = str(payload.get("school_slug") or payload.get("slug") or "").strip().lower()
     username = str(payload.get("username") or "").strip()
     password = str(payload.get("password") or "")
+    identifier = f"{slug}\n{username.lower()}"
+    token = None
+    with core.db() as c:
+        if _login_locked(c, identifier):
+            raise HTTPException(429, "Too many sign-in attempts; try again in five minutes")
+        school = c.execute("SELECT * FROM sh_schools WHERE slug=? AND active=1", (slug,)).fetchone()
+        row = None
+        if school:
+            row = c.execute(
+                "SELECT * FROM sh_users WHERE school_id=? AND username=? AND active=1", (school["id"], username),
+            ).fetchone()
+        valid = bool(row and hmac.compare_digest(row["password_hash"], core.hash_pw(password, row["salt"])))
+        if valid:
+            token = _new_session(c, row["id"])
+            user = _public_user(_user_by_id(c, row["id"], school["id"]))
+            c.execute("DELETE FROM sh_login_attempts WHERE identifier=?", (identifier,))
+    if not valid:
+        with core.db() as c:
+            _record_login_failure(c, identifier)
+        raise HTTPException(401, "School or username is incorrect")
+    return {"token": token, "user": user, "school": {"id": school["id"], "name": school["name"], "slug": school["slug"]}}
+
+
+@router.post("/password-recovery/request")
+def request_password_recovery(request: Request, payload: dict = Body(...)):
+    if not os.environ.get("SCHOOL_HUB_SMTP_HOST", "").strip():
+        raise HTTPException(503, "Password recovery email is not configured")
+    slug = str(payload.get("school_slug") or payload.get("slug") or "").strip().lower()
+    username = str(payload.get("username") or "").strip()
     with core.db() as c:
         school = c.execute("SELECT * FROM sh_schools WHERE slug=? AND active=1", (slug,)).fetchone()
-        if not school:
-            raise HTTPException(401, "School or username is incorrect")
+        account = None
+        if school:
+            account = c.execute(
+                "SELECT * FROM sh_users WHERE school_id=? AND username=? AND active=1", (school["id"], username),
+            ).fetchone()
+        if school and account:
+            raw = _issue_password_reset(c, school["id"], account["id"])
+            try:
+                _send_recovery_email(request, school, account, raw)
+            except Exception:
+                # Do not reveal whether an account exists or expose SMTP details.
+                _audit(c, {"school_id": school["id"], "id": account["id"]}, "Recovery email delivery failed", account["username"])
+    return {"ok": True, "message": "If the account exists, a recovery message has been sent."}
+
+
+@router.post("/password-recovery/reset")
+def reset_password(payload: dict = Body(...)):
+    raw = str(payload.get("token") or "")
+    password = payload.get("new_password") or payload.get("password")
+    if not raw or not _password_ok(password):
+        raise HTTPException(400, "A valid reset token and password of at least 8 characters are required")
+    with core.db() as c:
         row = c.execute(
-            "SELECT * FROM sh_users WHERE school_id=? AND username=? AND active=1", (school["id"], username),
+            """SELECT r.*, u.school_id AS account_school_id FROM sh_password_resets r
+               JOIN sh_users u ON u.id=r.user_id AND u.school_id=r.school_id
+               JOIN sh_schools s ON s.id=r.school_id
+               WHERE r.token_hash=? AND s.active=1 AND u.active=1""", (_hash_token(raw),),
         ).fetchone()
-        if not row or not hmac.compare_digest(row["password_hash"], core.hash_pw(password, row["salt"])):
-            raise HTTPException(401, "School or username is incorrect")
-        token = _new_session(c, row["id"])
-        user = _public_user(_user_by_id(c, row["id"], school["id"]))
-    return {"token": token, "user": user, "school": {"id": school["id"], "name": school["name"], "slug": school["slug"]}}
+        if not row or row["used_at"] or row["expires_at"] <= time.time():
+            raise HTTPException(400, "This recovery link is invalid or has expired")
+        claimed = c.execute(
+            "UPDATE sh_password_resets SET used_at=? WHERE id=? AND used_at IS NULL AND expires_at>?",
+            (core.now_iso(), row["id"], time.time()),
+        )
+        if claimed.rowcount != 1:
+            raise HTTPException(400, "This recovery link has already been used")
+        salt = secrets.token_hex(16)
+        c.execute(
+            "UPDATE sh_users SET password_hash=?,salt=? WHERE id=? AND school_id=?",
+            (core.hash_pw(password, salt), salt, row["user_id"], row["school_id"]),
+        )
+        c.execute(
+            "UPDATE sh_password_resets SET used_at=? WHERE school_id=? AND user_id=? AND used_at IS NULL",
+            (core.now_iso(), row["school_id"], row["user_id"]),
+        )
+        c.execute("DELETE FROM sh_sessions WHERE user_id=?", (row["user_id"],))
+        _audit(c, {"school_id": row["school_id"], "id": row["user_id"]}, "Password reset", "Single-use recovery link")
+    return {"ok": True}
+
+
+@router.post("/password")
+def change_password(request: Request, payload: dict = Body(...), user=Depends(school_user)):
+    current = payload.get("current_password")
+    new_password = payload.get("new_password") or payload.get("password")
+    if not _password_ok(new_password):
+        raise HTTPException(400, "New password must be at least 8 characters")
+    with core.db() as c:
+        target = _user_row(c, user["school_id"], user["id"], active_only=False)
+        if not hmac.compare_digest(target["password_hash"], core.hash_pw(str(current or ""), target["salt"])):
+            raise HTTPException(400, "Current password is incorrect")
+        salt = secrets.token_hex(16)
+        c.execute("UPDATE sh_users SET password_hash=?,salt=? WHERE id=?", (core.hash_pw(new_password, salt), salt, user["id"]))
+        c.execute(
+            "UPDATE sh_password_resets SET used_at=? WHERE school_id=? AND user_id=? AND used_at IS NULL",
+            (core.now_iso(), user["school_id"], user["id"]),
+        )
+        current_hash = _hash_token(_request_token(request))
+        c.execute("DELETE FROM sh_sessions WHERE user_id=? AND token_hash<>?", (user["id"], current_hash))
+        _audit(c, user, "Changed password", "Other sessions revoked")
+    return {"ok": True}
 
 
 @router.post("/logout")
@@ -709,8 +1456,8 @@ def me(user=Depends(school_user)):
 
 
 def _require_school_admin(user: dict):
-    if user["role"] != "school_admin":
-        raise HTTPException(403, "Only the school administrator can manage AuraScan sync")
+    if not _has_permission(user, "manage_aurascan"):
+        raise HTTPException(403, "You do not have permission to manage this school's AuraScan sync")
 
 
 @router.get("/aurascan")
@@ -751,17 +1498,27 @@ def bootstrap(user=Depends(school_user)):
     with core.db() as c:
         school_id = user["school_id"]
         class_ids = _visible_class_ids(c, user)
-        aurascan = _aurascan_settings(c, school_id) if user["role"] == "school_admin" else None
+        aurascan = _aurascan_settings(c, school_id) if _has_permission(user, "manage_aurascan") else None
         classes = [_class_dict(c, r) for r in c.execute(
             "SELECT * FROM sh_classes WHERE school_id=? AND active=1 ORDER BY name", (school_id,),
         ) if r["id"] in class_ids]
-        staff = [_public_user(r) for r in c.execute(
+        staff = [] if user["role"] in PARENT_ROLES else [_public_user(r) for r in c.execute(
             "SELECT * FROM sh_users WHERE school_id=? AND active=1 AND role<>'student' ORDER BY full_name", (school_id,),
         )]
         if _is_leadership(user):
             students = [_public_user(r) for r in c.execute(
                 "SELECT * FROM sh_users WHERE school_id=? AND active=1 AND role='student' ORDER BY full_name", (school_id,),
             )]
+        elif user["role"] in PARENT_ROLES:
+            linked = _linked_student_ids(c, school_id, user["id"])
+            if linked:
+                marks = ",".join("?" for _ in linked)
+                students = [_public_user(r) for r in c.execute(
+                    f"SELECT * FROM sh_users WHERE school_id=? AND active=1 AND role='student' AND id IN ({marks}) ORDER BY full_name",
+                    [school_id, *sorted(linked)],
+                )]
+            else:
+                students = []
         elif user["role"] == "student":
             students = [_public_user(_user_by_id(c, user["id"], school_id))]
         elif class_ids:
@@ -775,8 +1532,27 @@ def bootstrap(user=Depends(school_user)):
             students = []
         for student in students:
             student["class_ids"] = [r[0] for r in c.execute(
-                "SELECT class_id FROM sh_enrollments WHERE student_id=? AND active=1", (student["id"],),
+                "SELECT class_id FROM sh_enrollments WHERE school_id=? AND student_id=? AND active=1", (school_id, student["id"]),
             )]
+            student["class_id"] = student["class_ids"][0] if student["class_ids"] else ""
+        for person in staff:
+            if person["role"] in PARENT_ROLES:
+                person["class_ids"] = []
+            elif person["role"] == "student":
+                person["class_ids"] = [r[0] for r in c.execute(
+                    "SELECT class_id FROM sh_enrollments WHERE school_id=? AND student_id=? AND active=1", (school_id, person["id"]),
+                )]
+            else:
+                person["class_ids"] = [r[0] for r in c.execute(
+                    "SELECT class_id FROM sh_teacher_assignments WHERE school_id=? AND teacher_id=? AND active=1 ORDER BY id",
+                    (school_id, person["id"]),
+                )]
+            person["class_id"] = person["class_ids"][0] if person["class_ids"] else ""
+        if _can_grant_permissions(user):
+            for person in [*staff, *students]:
+                person["permissions"] = [r[0] for r in c.execute(
+                    "SELECT permission FROM sh_user_permissions WHERE school_id=? AND user_id=?", (school_id, person["id"]),
+                )]
 
         published = c.execute(
             "SELECT * FROM sh_timetables WHERE school_id=? AND status='published' ORDER BY published_at DESC LIMIT 1", (school_id,),
@@ -791,7 +1567,9 @@ def bootstrap(user=Depends(school_user)):
             ) if r["class_id"] in class_ids]
             timetable = {**dict(published), "entries": entries}
         timetables = []
-        if _can_manage_all(user):
+        if _can_manage_all(user) or _has_permission(user, "manage_timetable"):
+            # Timetable managers need drafts and the complete publication history;
+            # other users receive only the published timetable above.
             for t in c.execute("SELECT * FROM sh_timetables WHERE school_id=? ORDER BY id DESC", (school_id,)):
                 timetables.append({**dict(t), "entries": [dict(r) for r in c.execute(
                     """SELECT e.*, c.name AS class_name, u.full_name AS teacher_name
@@ -830,7 +1608,21 @@ def bootstrap(user=Depends(school_user)):
             d = dict(r)
             d["class_name"] = _class_name(c, r["class_id"])
             d["teacher_name"] = c.execute("SELECT full_name FROM sh_users WHERE id=?", (r["teacher_id"],)).fetchone()[0]
-            d["submission_count"] = c.execute("SELECT COUNT(*) FROM sh_submissions WHERE assignment_id=?", (r["id"],)).fetchone()[0]
+            if user["role"] == "student":
+                d["submission_count"] = c.execute(
+                    "SELECT COUNT(*) FROM sh_submissions WHERE assignment_id=? AND student_id=?", (r["id"], user["id"]),
+                ).fetchone()[0]
+            elif user["role"] in PARENT_ROLES:
+                linked = _linked_student_ids(c, school_id, user["id"])
+                if linked:
+                    marks = ",".join("?" for _ in linked)
+                    d["submission_count"] = c.execute(
+                        f"SELECT COUNT(*) FROM sh_submissions WHERE assignment_id=? AND student_id IN ({marks})", [r["id"], *sorted(linked)],
+                    ).fetchone()[0]
+                else:
+                    d["submission_count"] = 0
+            else:
+                d["submission_count"] = c.execute("SELECT COUNT(*) FROM sh_submissions WHERE assignment_id=?", (r["id"],)).fetchone()[0]
             assignments.append(d)
 
         submissions = []
@@ -842,7 +1634,10 @@ def bootstrap(user=Depends(school_user)):
         ):
             if user["role"] == "student" and r["student_id"] != user["id"]:
                 continue
-            if user["role"] != "student" and not _is_leadership(user) and r["class_id"] not in class_ids:
+            if user["role"] in PARENT_ROLES:
+                if r["student_id"] not in _linked_student_ids(c, school_id, user["id"]):
+                    continue
+            elif user["role"] != "student" and not _is_leadership(user) and r["class_id"] not in class_ids:
                 continue
             d = dict(r)
             d["has_file"] = bool(r["file_path"])
@@ -880,35 +1675,137 @@ def bootstrap(user=Depends(school_user)):
                     FROM sh_attendance a JOIN sh_classes c ON c.id=a.class_id JOIN sh_users u ON u.id=a.student_id
                     WHERE a.school_id=? AND a.class_id IN ({marks}) ORDER BY a.id DESC LIMIT 100""", [school_id, *class_ids],
             )]
+            if user["role"] == "student":
+                # A class roster is not a classmate's attendance record.  Students
+                # only receive their own attendance; parents only receive active
+                # links to their children.
+                attendance = [a for a in attendance if a["student_id"] == user["id"]]
+            elif user["role"] in PARENT_ROLES:
+                linked = _linked_student_ids(c, school_id, user["id"])
+                attendance = [a for a in attendance if a["student_id"] in linked]
         audit = []
-        if _can_manage_all(user):
+        if _has_permission(user, "manage_reports"):
             audit = [dict(r) for r in c.execute(
                 "SELECT * FROM sh_audit WHERE school_id=? ORDER BY id DESC LIMIT 200", (school_id,),
             )]
+        settings_row = c.execute("SELECT * FROM sh_school_settings WHERE school_id=?", (school_id,)).fetchone()
+        settings = dict(settings_row) if settings_row else {
+            "school_id": school_id, "brand_name": user["school_name"], "logo_url": "", "primary_color": "#4f46e5",
+            "academic_year": "", "current_term": "", "timezone": "Africa/Nairobi",
+        }
+        subjects = [dict(r) for r in c.execute("SELECT * FROM sh_subjects WHERE school_id=? AND active=1 ORDER BY name", (school_id,))]
+        terms = [dict(r) for r in c.execute("SELECT * FROM sh_terms WHERE school_id=? AND active=1 ORDER BY academic_year DESC,id DESC", (school_id,))]
+        parent_links = []
+        if _can_manage_users(user):
+            parent_links = [dict(r) for r in c.execute(
+                """SELECT l.*, p.full_name AS parent_name, s.full_name AS student_name
+                   FROM sh_parent_links l JOIN sh_users p ON p.id=l.parent_id AND p.school_id=l.school_id
+                   JOIN sh_users s ON s.id=l.student_id AND s.school_id=l.school_id
+                   WHERE l.school_id=? ORDER BY l.id DESC""", (school_id,),
+            )]
+        elif user["role"] in PARENT_ROLES:
+            parent_links = [dict(r) for r in c.execute(
+                """SELECT l.*, s.full_name AS student_name FROM sh_parent_links l
+                   JOIN sh_users s ON s.id=l.student_id AND s.school_id=l.school_id
+                   WHERE l.school_id=? AND l.parent_id=? AND l.active=1 ORDER BY l.id DESC""", (school_id, user["id"]),
+            )]
+        exams = []
+        exam_results = []
+        for r in c.execute("SELECT * FROM sh_exams WHERE school_id=? ORDER BY exam_date DESC,id DESC LIMIT 100", (school_id,)):
+            if r["class_id"] not in class_ids and not _is_leadership(user) and not _has_permission(user, "view_all"):
+                continue
+            d = dict(r); d["class_name"] = _class_name(c, r["class_id"]); exams.append(d)
+            for result in c.execute(
+                """SELECT r.*,u.full_name AS student_name FROM sh_exam_results r JOIN sh_users u ON u.id=r.student_id AND u.school_id=r.school_id
+                   WHERE r.exam_id=? AND r.school_id=?""", (r["id"], school_id),
+            ):
+                if user["role"] == "student" and result["student_id"] != user["id"]: continue
+                if user["role"] in PARENT_ROLES and result["student_id"] not in _linked_student_ids(c, school_id, user["id"]): continue
+                if user["role"] in {"student", *PARENT_ROLES} and not result["approved"]: continue
+                exam_results.append(dict(result))
+        report_cards = []
+        for r in c.execute("SELECT * FROM sh_report_cards WHERE school_id=? ORDER BY generated_at DESC,id DESC LIMIT 100", (school_id,)):
+            if not _can_access_student_records(c, user, r["student_id"]): continue
+            if user["role"] in {"student", *PARENT_ROLES} and r["status"] != "published": continue
+            d = dict(r); d["student_name"] = c.execute("SELECT full_name FROM sh_users WHERE id=? AND school_id=?", (r["student_id"], school_id)).fetchone()[0]
+            report_cards.append(d)
+        grading_schemes = []
+        for r in c.execute("SELECT * FROM sh_grading_schemes WHERE school_id=? AND active=1 ORDER BY id", (school_id,)):
+            d = dict(r); d["bands"] = json.loads(d["bands"] or "[]"); grading_schemes.append(d)
+        if not grading_schemes: grading_schemes = [_grading_scheme(c, school_id)]
         return {
             "me": user,
             "school": {"id": school_id, "name": user["school_name"], "slug": user["school_slug"]},
             "permissions": {
-                "manage_school": _can_manage_all(user), "manage_users": _can_manage_users(user),
-                "manage_timetable": _can_manage_all(user), "is_staff": user["role"] != "student",
+                "manage_school": _can_manage_all(user) or _has_permission(user, "manage_settings"),
+                "manage_users": _can_manage_users(user),
+                "manage_classes": _can_manage_class_admin(user) or _teacher_has_assigned_class(c, user),
+                "can_manage_class_admin": _can_manage_class_admin(user),
+                "can_enroll_students": _can_manage_users(user) or _can_manage_class_admin(user) or _teacher_has_assigned_class(c, user),
+                "can_manage_all": _can_manage_all(user),
+                "manage_timetable": _has_permission(user, "manage_timetable"),
+                "manage_settings": _has_permission(user, "manage_settings"),
+                "manage_finance": _has_permission(user, "manage_finance"),
+                "manage_reports": _has_permission(user, "manage_reports"),
+                "manage_grading": _can_manage_grading(c, user),
+                "is_staff": user["role"] != "student" and user["role"] not in PARENT_ROLES,
                 "is_leadership": _is_leadership(user),
-                "manage_aurascan": user["role"] == "school_admin",
+                "manage_aurascan": _has_permission(user, "manage_aurascan"),
+                "can_grant_permissions": _can_grant_permissions(user),
+                "grants": user.get("permissions", []),
             },
             "classes": classes, "staff": staff, "students": students,
             "timetable": timetable, "timetables": timetables,
             "announcements": announcements, "assemblies": assemblies,
             "assignments": assignments, "submissions": submissions, "requests": requests,
             "groups": groups, "notifications": notifications, "attendance": attendance, "audit": audit,
+            "settings": settings, "subjects": subjects, "terms": terms, "parent_links": parent_links,
+            "exams": exams, "exam_results": exam_results, "report_cards": report_cards, "grading_schemes": grading_schemes,
             "aurascan": aurascan,
         }
 
 
 # --------------------------------------------------------------------- people and classes
+def _requested_permissions(payload: dict, user: dict) -> set[str]:
+    raw = payload.get("permissions", [])
+    if not isinstance(raw, list) or any(not isinstance(x, str) for x in raw):
+        raise HTTPException(400, "Permissions must be a list of permission names")
+    requested = set(raw)
+    unknown = requested - CUSTOM_PERMISSIONS
+    if unknown:
+        raise HTTPException(400, "Unknown permission: " + ", ".join(sorted(unknown)))
+    if requested and not _can_grant_permissions(user):
+        raise HTTPException(403, "Only the school administrator or principal can grant permissions")
+    if "permissions" in payload and not _can_grant_permissions(user):
+        raise HTTPException(403, "Only the school administrator or principal can change permission grants")
+    return requested
+
+
+def _set_permissions(c, school_id: int, user_id: int, permissions, actor: dict):
+    c.execute("DELETE FROM sh_user_permissions WHERE school_id=? AND user_id=?", (school_id, user_id))
+    for permission in sorted(permissions):
+        c.execute(
+            "INSERT INTO sh_user_permissions(school_id,user_id,permission,granted_by,created_at) VALUES(?,?,?,?,?)",
+            (school_id, user_id, permission, actor["id"], core.now_iso()),
+        )
+
+
 @router.post("/users")
 def create_user(payload: dict = Body(...), user=Depends(school_user)):
     role = str(payload.get("role") or "teacher")
     if role not in ROLE_LABELS:
         raise HTTPException(400, "Unknown school position")
+    requested_permissions = _requested_permissions(payload, user)
+    if role in {"student", *PARENT_ROLES} and requested_permissions:
+        raise HTTPException(400, "Students and parents cannot be granted staff permissions")
+    if _is_privileged_position(role) and not _can_grant_permissions(user):
+        raise HTTPException(403, "Only the school administrator or principal can create this position")
+    if role == "school_admin" and user["role"] != "school_admin":
+        raise HTTPException(403, "Only the school administrator can create another school administrator")
+    if role == "custom" and not str(payload.get("position") or "").strip():
+        raise HTTPException(400, "Give the custom position a display title")
+    # Teachers may register students in their own classes, but only an authorized
+    # people manager may create staff, parents, or other account types.
     if not _can_manage_users(user) and not (user["role"] in TEACHER_ROLES and role == "student"):
         raise HTTPException(403, "You cannot create this type of account")
     full_name = str(payload.get("full_name") or "").strip()
@@ -916,38 +1813,45 @@ def create_user(payload: dict = Body(...), user=Depends(school_user)):
     password = payload.get("password")
     if len(full_name) < 2 or not _username_ok(username) or not _password_ok(password):
         raise HTTPException(400, "Enter a name, valid username and password of at least 8 characters")
-    class_id = payload.get("class_id")
-    class_id = int(class_id) if class_id else None
+    try:
+        class_id = int(payload.get("class_id")) if payload.get("class_id") else None
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Choose a valid class")
     with core.db() as c:
         if role == "student":
             if not class_id:
                 raise HTTPException(400, "Choose the class for this student")
             _class_row(c, user["school_id"], class_id)
-            if not _can_manage_class(c, user, class_id):
-                raise HTTPException(403, "You can only register students in your assigned classes")
-        elif not _can_manage_users(user) and role not in TEACHER_ROLES:
+            if not _can_enroll_in_class(c, user, class_id):
+                raise HTTPException(403, "You can only register students in classes you manage")
+        elif not _can_manage_users(user):
             raise HTTPException(403, "You cannot create this position")
-        if role in {"school_admin", "principal"} and not user["role"] == "school_admin":
-            raise HTTPException(403, "Only a school administrator can create this position")
+        if class_id and role not in {"student", *PARENT_ROLES}:
+            _class_row(c, user["school_id"], class_id)
+            if not _can_manage_class_admin(user):
+                raise HTTPException(403, "You cannot allocate this staff member to a class")
+            if not _is_teaching_staff(role):
+                raise HTTPException(400, "Choose a staff member as the teacher")
         salt = secrets.token_hex(16)
         try:
             uid = c.execute(
-                """INSERT INTO sh_users(school_id,username,password_hash,salt,full_name,role,position,created_at)
-                   VALUES(?,?,?,?,?,?,?,?)""",
-                (user["school_id"], username, core.hash_pw(password, salt), salt, full_name[:120], role,
+                """INSERT INTO sh_users(school_id,username,password_hash,salt,full_name,email,role,position,created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?)""",
+                (user["school_id"], username, core.hash_pw(password, salt), salt, full_name[:120],
+                 str(payload.get("email") or "").strip()[:160], role,
                  str(payload.get("position") or ROLE_LABELS[role])[:120], core.now_iso()),
             ).lastrowid
         except sqlite3.IntegrityError:
             raise HTTPException(400, "That username already exists in this school")
         new_user = _user_by_id(c, uid, user["school_id"])
+        _set_permissions(c, user["school_id"], uid, requested_permissions, user)
         if role == "student":
             c.execute(
                 "INSERT INTO sh_enrollments(school_id,class_id,student_id,created_at) VALUES(?,?,?,?)",
                 (user["school_id"], class_id, uid, core.now_iso()),
             )
             _sync_aura_person(c, new_user, _class_name(c, class_id))
-        elif class_id:
-            _class_row(c, user["school_id"], class_id)
+        elif class_id and role not in PARENT_ROLES:
             c.execute(
                 """INSERT INTO sh_teacher_assignments(school_id,class_id,teacher_id,subject,is_class_teacher,created_at)
                    VALUES(?,?,?,?,?,?)""",
@@ -957,40 +1861,129 @@ def create_user(payload: dict = Body(...), user=Depends(school_user)):
             if role == "class_teacher":
                 _set_class_teacher(c, class_id, uid)
         _audit(c, user, "Created school user", f"{full_name} ({role})")
-    return {"ok": True, "id": uid, "user": _public_user(new_user)}
+    created = _public_user(new_user)
+    created["permissions"] = sorted(requested_permissions)
+    return {"ok": True, "id": uid, "user": created}
 
 
 @router.put("/users/{uid}")
 def update_user(uid: int, payload: dict = Body(...), user=Depends(school_user)):
     if not _can_manage_users(user):
-        raise HTTPException(403, "Only school administrators or the Head of Studies can change positions")
+        raise HTTPException(403, "Only authorized school administrators can change positions")
+    requested_permissions = _requested_permissions(payload, user)
+    permissions_changed = "permissions" in payload
     with core.db() as c:
         target = _user_row(c, user["school_id"], uid, active_only=False)
         role = str(payload.get("role") or target["role"])
         if role not in ROLE_LABELS:
             raise HTTPException(400, "Unknown school position")
-        active = 1 if payload.get("active", target["active"]) else 0
+        if role != target["role"] and not _can_grant_permissions(user):
+            raise HTTPException(403, "Only the school administrator or principal can change school positions")
+        if role == "school_admin" and user["role"] != "school_admin":
+            raise HTTPException(403, "Only the school administrator can change a school administrator position")
+        if target["role"] == "school_admin" and user["role"] != "school_admin":
+            raise HTTPException(403, "Only the school administrator can change a school administrator account")
+        if role in {"student", *PARENT_ROLES} and requested_permissions:
+            raise HTTPException(400, "Students and parents cannot be granted staff permissions")
+        if (_is_privileged_position(role) or _is_privileged_position(target["role"])) and not _can_grant_permissions(user):
+            raise HTTPException(403, "Only the school administrator or principal can change this privileged position")
+        requested_email = str(payload.get("email", target["email"] or "")).strip()[:160]
+        if requested_email != (target["email"] or "") and not _can_grant_permissions(user):
+            raise HTTPException(403, "Only the school administrator or principal can change recovery email addresses")
+        if "active" in payload and not isinstance(payload["active"], bool):
+            raise HTTPException(400, "active must be a boolean")
+        active = 1 if payload.get("active", bool(target["active"])) else 0
+        role_changed = role != target["role"]
+        requested_class_id = None
+        if payload.get("class_id"):
+            try:
+                requested_class_id = int(payload["class_id"])
+            except (TypeError, ValueError):
+                raise HTTPException(400, "Choose a valid class")
+        previous_class = c.execute(
+            "SELECT class_id FROM sh_enrollments WHERE school_id=? AND student_id=? AND active=1 ORDER BY id LIMIT 1",
+            (user["school_id"], uid),
+        ).fetchone()
+        previous_assignment = c.execute(
+            "SELECT class_id FROM sh_teacher_assignments WHERE school_id=? AND teacher_id=? AND active=1 ORDER BY id LIMIT 1",
+            (user["school_id"], uid),
+        ).fetchone()
+        if role == "student" and (role_changed or requested_class_id is not None):
+            if requested_class_id is None and previous_class:
+                requested_class_id = previous_class[0]
+            if requested_class_id is None:
+                raise HTTPException(400, "Choose a class for this student")
+            _class_row(c, user["school_id"], requested_class_id)
+            if not _can_enroll_in_class(c, user, requested_class_id):
+                raise HTTPException(403, "You cannot allocate this student to that class")
+        elif requested_class_id is not None:
+            if role in PARENT_ROLES:
+                raise HTTPException(400, "Parent accounts do not belong to a class")
+            if not _is_teaching_staff(role):
+                raise HTTPException(400, "Choose a staff member as the teacher")
+            _class_row(c, user["school_id"], requested_class_id)
+            if not _can_manage_class_admin(user):
+                raise HTTPException(403, "You cannot allocate this staff member to a class")
+        if role == "class_teacher" and role_changed and requested_class_id is None:
+            if not previous_assignment:
+                raise HTTPException(400, "Choose a class for this class teacher")
+            requested_class_id = previous_assignment[0]
+            _class_row(c, user["school_id"], requested_class_id)
+        old_permissions = {r[0] for r in c.execute(
+            "SELECT permission FROM sh_user_permissions WHERE school_id=? AND user_id=?", (user["school_id"], uid),
+        )}
+        if role == "custom" and not str(payload.get("position") or target["position"] or "").strip():
+            raise HTTPException(400, "Give the custom position a display title")
         if target["role"] == "school_admin" and (role != "school_admin" or not active):
             admins = c.execute("SELECT COUNT(*) FROM sh_users WHERE school_id=? AND role='school_admin' AND active=1", (user["school_id"],)).fetchone()[0]
             if admins <= 1:
                 raise HTTPException(400, "Keep at least one active school administrator")
         c.execute(
-            "UPDATE sh_users SET full_name=?,role=?,position=?,active=? WHERE id=?",
-            (str(payload.get("full_name") or target["full_name"])[:120], role,
+            "UPDATE sh_users SET full_name=?,email=?,role=?,position=?,active=? WHERE id=?",
+            (str(payload.get("full_name") or target["full_name"])[:120], requested_email, role,
              str(payload.get("position") or ROLE_LABELS[role])[:120], active, uid),
         )
-        if role != target["role"] or not active:
+        if permissions_changed:
+            _set_permissions(c, user["school_id"], uid, requested_permissions, user)
+        elif role != target["role"]:
+            # A role change is a new authorization context.  Do not carry a
+            # custom manager's old grants into the new role.
+            _set_permissions(c, user["school_id"], uid, set(), user)
+        if role != target["role"] or not active or (permissions_changed and old_permissions != requested_permissions):
             c.execute("DELETE FROM sh_sessions WHERE user_id=?", (uid,))
+        if role != target["role"]:
+            # Historical rows remain for reports, but obsolete access allocations do not.
+            c.execute("UPDATE sh_enrollments SET active=0 WHERE school_id=? AND student_id=?", (user["school_id"], uid))
+            c.execute("UPDATE sh_teacher_assignments SET active=0 WHERE school_id=? AND teacher_id=?", (user["school_id"], uid))
+            c.execute("UPDATE sh_classes SET class_teacher_id=NULL WHERE school_id=? AND class_teacher_id=?", (user["school_id"], uid))
         if target["role"] == "class_teacher" and (role != "class_teacher" or not active):
             for row in c.execute("SELECT id FROM sh_classes WHERE school_id=? AND class_teacher_id=?", (user["school_id"], uid)):
                 _set_class_teacher(c, row[0], None)
-        if role == "class_teacher" and active and target["role"] != "class_teacher":
+        if active and role == "student" and (role_changed or requested_class_id is not None):
+            # A role change into a student must leave exactly one active class
+            # allocation; historical enrollment rows remain available for audit.
+            c.execute("UPDATE sh_enrollments SET active=0 WHERE school_id=? AND student_id=?", (user["school_id"], uid))
+            c.execute(
+                """INSERT INTO sh_enrollments(school_id,class_id,student_id,active,created_at) VALUES(?,?,?,1,?)
+                   ON CONFLICT(class_id,student_id) DO UPDATE SET active=1""",
+                (user["school_id"], requested_class_id, uid, core.now_iso()),
+            )
+        if active and requested_class_id is not None and role not in {"student", *PARENT_ROLES}:
             assignment = c.execute(
-                "SELECT class_id FROM sh_teacher_assignments WHERE school_id=? AND teacher_id=? AND active=1 ORDER BY id LIMIT 1",
-                (user["school_id"], uid),
+                "SELECT id FROM sh_teacher_assignments WHERE school_id=? AND class_id=? AND teacher_id=? ORDER BY id DESC LIMIT 1",
+                (user["school_id"], requested_class_id, uid),
             ).fetchone()
             if assignment:
-                _set_class_teacher(c, assignment[0], uid)
+                c.execute("UPDATE sh_teacher_assignments SET active=1 WHERE id=?", (assignment[0],))
+            else:
+                c.execute(
+                    """INSERT INTO sh_teacher_assignments(school_id,class_id,teacher_id,subject,is_class_teacher,active,created_at)
+                       VALUES(?,?,?,?,?,1,?)""",
+                    (user["school_id"], requested_class_id, uid, str(payload.get("subject") or "General")[:100],
+                     1 if role == "class_teacher" else 0, core.now_iso()),
+                )
+            if role == "class_teacher":
+                _set_class_teacher(c, requested_class_id, uid)
         updated_user = _user_by_id(c, uid, user["school_id"])
         already_synced = c.execute(
             "SELECT 1 FROM sh_aurascan_people WHERE user_id=? AND school_id=?",
@@ -1002,10 +1995,26 @@ def update_user(uid: int, payload: dict = Body(...), user=Depends(school_user)):
     return {"ok": True}
 
 
+@router.post("/users/{uid}/recovery-link")
+def administrator_recovery_link(uid: int, request: Request, user=Depends(school_user)):
+    if not _can_grant_permissions(user):
+        raise HTTPException(403, "Only the school administrator or principal can issue recovery links")
+    with core.db() as c:
+        target = _user_row(c, user["school_id"], uid, active_only=False)
+        if target["role"] == "school_admin" and user["role"] != "school_admin":
+            raise HTTPException(403, "Only the school administrator can issue a recovery link for a school administrator")
+        if not target["active"]:
+            raise HTTPException(400, "Reactivate the account before issuing a recovery link")
+        raw = _issue_password_reset(c, user["school_id"], uid, user["id"])
+        url = _recovery_url(request, raw)
+        _audit(c, user, "Issued administrator recovery link", f"user #{uid}; token not stored or logged")
+    return {"ok": True, "recovery_url": url, "expires_in": 3600}
+
+
 @router.post("/classes")
 def create_class(payload: dict = Body(...), user=Depends(school_user)):
-    if not _can_manage_users(user):
-        raise HTTPException(403, "Only school administrators or the Head of Studies can create classes")
+    if not _can_manage_class_admin(user):
+        raise HTTPException(403, "You do not have permission to create classes")
     name = str(payload.get("name") or "").strip()
     if not name:
         raise HTTPException(400, "Class name is required")
@@ -1013,7 +2022,7 @@ def create_class(payload: dict = Body(...), user=Depends(school_user)):
     with core.db() as c:
         if teacher_id:
             teacher = _user_row(c, user["school_id"], int(teacher_id))
-            if teacher["role"] == "student":
+            if not _is_teaching_staff(teacher["role"]):
                 raise HTTPException(400, "Choose a staff member as class teacher")
         try:
             cid = c.execute(
@@ -1035,7 +2044,7 @@ def create_class(payload: dict = Body(...), user=Depends(school_user)):
 
 @router.put("/classes/{cid}")
 def update_class(cid: int, payload: dict = Body(...), user=Depends(school_user)):
-    if not _can_manage_users(user):
+    if not _can_manage_class_admin(user):
         raise HTTPException(403, "You cannot change this class")
     with core.db() as c:
         old = _class_row(c, user["school_id"], cid)
@@ -1043,7 +2052,7 @@ def update_class(cid: int, payload: dict = Body(...), user=Depends(school_user))
         teacher_id = payload.get("class_teacher_id", old["class_teacher_id"])
         if teacher_id:
             teacher = _user_row(c, user["school_id"], int(teacher_id))
-            if teacher["role"] == "student":
+            if not _is_teaching_staff(teacher["role"]):
                 raise HTTPException(400, "Choose a staff member as class teacher")
         c.execute("UPDATE sh_classes SET name=?,class_teacher_id=? WHERE id=?", (name[:120], int(teacher_id) if teacher_id else None, cid))
         if teacher_id and int(teacher_id) != old["class_teacher_id"]:
@@ -1059,12 +2068,12 @@ def update_class(cid: int, payload: dict = Body(...), user=Depends(school_user))
 
 @router.post("/classes/{cid}/teachers")
 def assign_teacher(cid: int, payload: dict = Body(...), user=Depends(school_user)):
-    if not _can_manage_users(user):
+    if not _can_manage_class_admin(user):
         raise HTTPException(403, "You cannot assign teachers")
     with core.db() as c:
         _class_row(c, user["school_id"], cid)
         teacher = _user_row(c, user["school_id"], int(payload.get("teacher_id")))
-        if teacher["role"] == "student":
+        if not _is_teaching_staff(teacher["role"]):
             raise HTTPException(400, "Choose a staff member")
         is_ct = bool(payload.get("is_class_teacher"))
         c.execute(
@@ -1082,8 +2091,8 @@ def assign_teacher(cid: int, payload: dict = Body(...), user=Depends(school_user
 def enroll_student(cid: int, payload: dict = Body(...), user=Depends(school_user)):
     with core.db() as c:
         _class_row(c, user["school_id"], cid)
-        if not _can_manage_class(c, user, cid):
-            raise HTTPException(403, "You can only enrol students in your assigned classes")
+        if not _can_enroll_in_class(c, user, cid):
+            raise HTTPException(403, "You can only enrol students in classes you manage")
         student = _user_row(c, user["school_id"], int(payload.get("student_id")))
         if student["role"] != "student":
             raise HTTPException(400, "Choose a student account")
@@ -1096,10 +2105,194 @@ def enroll_student(cid: int, payload: dict = Body(...), user=Depends(school_user
     return {"ok": True}
 
 
+# --------------------------------------------------------------------- school settings
+@router.get("/settings")
+def get_school_settings(user=Depends(school_user)):
+    with core.db() as c:
+        row = c.execute("SELECT * FROM sh_school_settings WHERE school_id=?", (user["school_id"],)).fetchone()
+        settings = dict(row) if row else {
+            "school_id": user["school_id"], "brand_name": user["school_name"], "logo_url": "",
+            "primary_color": "#4f46e5", "academic_year": "", "current_term": "", "timezone": "Africa/Nairobi",
+        }
+        subjects = [dict(r) for r in c.execute(
+            "SELECT * FROM sh_subjects WHERE school_id=? ORDER BY name", (user["school_id"],),
+        )]
+        terms = [dict(r) for r in c.execute(
+            "SELECT * FROM sh_terms WHERE school_id=? ORDER BY academic_year DESC,id DESC", (user["school_id"],),
+        )]
+        return {"settings": settings, "subjects": subjects, "terms": terms}
+
+
+@router.put("/settings")
+def update_school_settings(payload: dict = Body(...), user=Depends(school_user)):
+    if not _has_permission(user, "manage_settings"):
+        raise HTTPException(403, "Only school leadership can change school settings")
+    color = str(payload.get("primary_color") or "#4f46e5")
+    if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+        raise HTTPException(400, "Primary color must be a six-digit hex color")
+    logo_url = str(payload.get("logo_url") or "").strip()
+    if logo_url and not (logo_url.startswith("/") or logo_url.startswith("https://")):
+        raise HTTPException(400, "Logo must be a same-origin path or an HTTPS URL")
+    values = {
+        "brand_name": str(payload.get("brand_name") or user["school_name"]).strip()[:120],
+        "logo_url": logo_url[:500], "primary_color": color,
+        "academic_year": str(payload.get("academic_year") or "").strip()[:40],
+        "current_term": str(payload.get("current_term") or "").strip()[:120],
+        "timezone": str(payload.get("timezone") or "Africa/Nairobi").strip()[:80],
+    }
+    if not values["brand_name"]:
+        raise HTTPException(400, "School name is required")
+    with core.db() as c:
+        c.execute(
+            """INSERT INTO sh_school_settings(school_id,brand_name,logo_url,primary_color,academic_year,current_term,timezone,updated_at,updated_by)
+               VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(school_id) DO UPDATE SET
+               brand_name=excluded.brand_name,logo_url=excluded.logo_url,primary_color=excluded.primary_color,
+               academic_year=excluded.academic_year,current_term=excluded.current_term,timezone=excluded.timezone,
+               updated_at=excluded.updated_at,updated_by=excluded.updated_by""",
+            (user["school_id"], values["brand_name"], values["logo_url"], color, values["academic_year"],
+             values["current_term"], values["timezone"], core.now_iso(), user["id"]),
+        )
+        _audit(c, user, "Updated school settings", values["academic_year"] or values["brand_name"])
+    return {"ok": True, **values}
+
+
+@router.post("/subjects")
+def create_subject(payload: dict = Body(...), user=Depends(school_user)):
+    if not _has_permission(user, "manage_settings"):
+        raise HTTPException(403, "Only school leadership can manage subjects")
+    name = str(payload.get("name") or "").strip()
+    if not name:
+        raise HTTPException(400, "Subject name is required")
+    class_id = int(payload["class_id"]) if payload.get("class_id") else None
+    with core.db() as c:
+        if class_id:
+            _class_row(c, user["school_id"], class_id)
+        duplicate = c.execute(
+            "SELECT id FROM sh_subjects WHERE school_id=? AND name=? COLLATE NOCASE AND class_id IS ?",
+            (user["school_id"], name[:100], class_id),
+        ).fetchone()
+        if duplicate:
+            raise HTTPException(400, "That subject already exists for this class")
+        sid = c.execute(
+            "INSERT INTO sh_subjects(school_id,name,class_id,active,created_at) VALUES(?,?,?,1,?)",
+            (user["school_id"], name[:100], class_id, core.now_iso()),
+        ).lastrowid
+        _audit(c, user, "Created subject", name)
+    return {"ok": True, "id": sid}
+
+
+@router.put("/subjects/{sid}")
+def update_subject(sid: int, payload: dict = Body(...), user=Depends(school_user)):
+    if not _has_permission(user, "manage_settings"):
+        raise HTTPException(403, "Only school leadership can manage subjects")
+    with core.db() as c:
+        subject = c.execute("SELECT * FROM sh_subjects WHERE id=? AND school_id=?", (sid, user["school_id"])).fetchone()
+        if not subject:
+            raise HTTPException(404, "Subject not found")
+        name = str(payload.get("name") or subject["name"]).strip()
+        class_id = int(payload["class_id"]) if payload.get("class_id") else (subject["class_id"] if "class_id" not in payload else None)
+        active = 1 if payload.get("active", subject["active"]) else 0
+        if not name or (class_id and not _class_row(c, user["school_id"], class_id)):
+            raise HTTPException(400, "Invalid subject")
+        c.execute("UPDATE sh_subjects SET name=?,class_id=?,active=? WHERE id=?", (name[:100], class_id, active, sid))
+        _audit(c, user, "Updated subject", name)
+    return {"ok": True}
+
+
+@router.post("/terms")
+def create_term(payload: dict = Body(...), user=Depends(school_user)):
+    if not _has_permission(user, "manage_settings"):
+        raise HTTPException(403, "Only school leadership can manage terms")
+    name = str(payload.get("name") or "").strip()
+    year = str(payload.get("academic_year") or "").strip()
+    start, end = str(payload.get("start_date") or ""), str(payload.get("end_date") or "")
+    if not name or not year or (start and end and end < start):
+        raise HTTPException(400, "Enter a term name, academic year and valid dates")
+    with core.db() as c:
+        tid = c.execute(
+            "INSERT INTO sh_terms(school_id,name,academic_year,start_date,end_date,active,created_at) VALUES(?,?,?,?,?,1,?)",
+            (user["school_id"], name[:120], year[:40], start[:10], end[:10], core.now_iso()),
+        ).lastrowid
+        _audit(c, user, "Created academic term", f"{name} ({year})")
+    return {"ok": True, "id": tid}
+
+
+@router.put("/terms/{tid}")
+def update_term(tid: int, payload: dict = Body(...), user=Depends(school_user)):
+    if not _has_permission(user, "manage_settings"):
+        raise HTTPException(403, "Only school leadership can manage terms")
+    with core.db() as c:
+        term = c.execute("SELECT * FROM sh_terms WHERE id=? AND school_id=?", (tid, user["school_id"])).fetchone()
+        if not term:
+            raise HTTPException(404, "Term not found")
+        name = str(payload.get("name") or term["name"]).strip()
+        year = str(payload.get("academic_year") or term["academic_year"]).strip()
+        start = str(payload.get("start_date", term["start_date"]) or "")
+        end = str(payload.get("end_date", term["end_date"]) or "")
+        active = 1 if payload.get("active", term["active"]) else 0
+        if not name or not year or (start and end and end < start):
+            raise HTTPException(400, "Invalid term")
+        c.execute("UPDATE sh_terms SET name=?,academic_year=?,start_date=?,end_date=?,active=? WHERE id=?",
+                  (name[:120], year[:40], start[:10], end[:10], active, tid))
+        _audit(c, user, "Updated academic term", name)
+    return {"ok": True}
+
+
+# --------------------------------------------------------------------- parents and guardians
+@router.post("/parents/{parent_id}/links")
+def link_parent_children(parent_id: int, payload: dict = Body(...), user=Depends(school_user)):
+    if not _can_manage_users(user):
+        raise HTTPException(403, "Only authorized school administrators can link parents to students")
+    raw_ids = payload.get("student_ids") or []
+    if not isinstance(raw_ids, list) or not raw_ids:
+        raise HTTPException(400, "Choose at least one student")
+    relationship = str(payload.get("relationship") or "Parent/Guardian").strip()[:120] or "Parent/Guardian"
+    with core.db() as c:
+        parent = _user_row(c, user["school_id"], parent_id, active_only=False)
+        if parent["role"] not in PARENT_ROLES:
+            raise HTTPException(400, "Choose a parent or guardian account")
+        linked = []
+        for raw_id in raw_ids:
+            try:
+                student_id = int(raw_id)
+            except (TypeError, ValueError):
+                raise HTTPException(400, "Invalid student ID")
+            student = _user_row(c, user["school_id"], student_id)
+            if student["role"] != "student":
+                raise HTTPException(400, "Choose a student account")
+            c.execute(
+                """INSERT INTO sh_parent_links(school_id,parent_id,student_id,relationship,active,created_at)
+                   VALUES(?,?,?,?,1,?) ON CONFLICT(parent_id,student_id) DO UPDATE SET
+                   active=1,relationship=excluded.relationship""",
+                (user["school_id"], parent_id, student_id, relationship, core.now_iso()),
+            )
+            linked.append(student_id)
+        _notify(c, user["school_id"], [parent_id], "School account linked", f"{len(linked)} student record(s) are now available to you.", "/student")
+        _audit(c, user, "Linked parent to students", f"parent #{parent_id}: {linked}")
+    return {"ok": True, "linked": linked}
+
+
+@router.delete("/parents/{parent_id}/links/{student_id}")
+def unlink_parent_child(parent_id: int, student_id: int, user=Depends(school_user)):
+    if not _can_manage_users(user):
+        raise HTTPException(403, "Only authorized school administrators can unlink parents")
+    with core.db() as c:
+        _user_row(c, user["school_id"], parent_id, active_only=False)
+        _user_row(c, user["school_id"], student_id, active_only=False)
+        cur = c.execute(
+            "UPDATE sh_parent_links SET active=0 WHERE school_id=? AND parent_id=? AND student_id=?",
+            (user["school_id"], parent_id, student_id),
+        )
+        if not cur.rowcount:
+            raise HTTPException(404, "Parent link not found")
+        _audit(c, user, "Unlinked parent from student", f"parent #{parent_id}, student #{student_id}")
+    return {"ok": True}
+
+
 # --------------------------------------------------------------------- timetables
 @router.post("/timetables")
 def create_timetable(payload: dict = Body(...), user=Depends(school_user)):
-    if not _can_manage_all(user):
+    if not _has_permission(user, "manage_timetable"):
         raise HTTPException(403, "Only school administrators or the Head of Studies can manage timetables")
     name = str(payload.get("name") or "School timetable").strip()
     with core.db() as c:
@@ -1114,13 +2307,14 @@ def create_timetable(payload: dict = Body(...), user=Depends(school_user)):
                    VALUES(?,?,?,?,?,?,?,?,?,?)""",
                 (user["school_id"], tid, e["class_id"], e["teacher_id"], e["subject"], e["weekday"], e["start"], e["end"], e["room"], e["class_teacher"]),
             )
-        _audit(c, user, "Created timetable draft", name)
-    return {"ok": True, "id": tid}
+        conflicts = _timetable_conflicts(c, user["school_id"], entries, tid)
+        _audit(c, user, "Created timetable draft", f"{name}; conflicts={len(conflicts)}")
+    return {"ok": True, "id": tid, "conflicts": conflicts}
 
 
 @router.put("/timetables/{tid}")
 def update_timetable(tid: int, payload: dict = Body(...), user=Depends(school_user)):
-    if not _can_manage_all(user):
+    if not _has_permission(user, "manage_timetable"):
         raise HTTPException(403, "You cannot manage timetables")
     with core.db() as c:
         t = c.execute("SELECT * FROM sh_timetables WHERE id=? AND school_id=?", (tid, user["school_id"])).fetchone()
@@ -1129,6 +2323,7 @@ def update_timetable(tid: int, payload: dict = Body(...), user=Depends(school_us
         if t["status"] != "draft":
             raise HTTPException(400, "Create a new draft to change a published timetable")
         entries = _validate_entries(c, user["school_id"], payload.get("entries") or [])
+        conflicts = _timetable_conflicts(c, user["school_id"], entries, tid)
         c.execute("DELETE FROM sh_timetable_entries WHERE timetable_id=?", (tid,))
         for e in entries:
             c.execute(
@@ -1137,38 +2332,171 @@ def update_timetable(tid: int, payload: dict = Body(...), user=Depends(school_us
                 (user["school_id"], tid, e["class_id"], e["teacher_id"], e["subject"], e["weekday"], e["start"], e["end"], e["room"], e["class_teacher"]),
             )
         c.execute("UPDATE sh_timetables SET name=? WHERE id=?", (str(payload.get("name") or t["name"])[:120], tid))
-    return {"ok": True}
+    return {"ok": True, "conflicts": conflicts}
 
 
 @router.post("/timetables/{tid}/publish")
-def publish_timetable(tid: int, user=Depends(school_user)):
-    if not _can_manage_all(user):
+def publish_timetable(tid: int, payload: dict = Body(default={}), user=Depends(school_user)):
+    if not _has_permission(user, "manage_timetable"):
         raise HTTPException(403, "You cannot publish timetables")
     with core.db() as c:
         t = c.execute("SELECT * FROM sh_timetables WHERE id=? AND school_id=?", (tid, user["school_id"])).fetchone()
         if not t:
             raise HTTPException(404, "Timetable not found")
-        c.execute("UPDATE sh_timetables SET status='archived' WHERE school_id=? AND status='published'", (user["school_id"],))
-        c.execute("UPDATE sh_timetables SET status='published',published_at=? WHERE id=?", (core.now_iso(), tid))
+        if t["status"] not in {"draft", "published"}:
+            raise HTTPException(400, "Historical timetables cannot be republished; create a new draft")
         entries = [dict(r) for r in c.execute("SELECT * FROM sh_timetable_entries WHERE timetable_id=?", (tid,))]
+        internal = _timetable_conflicts(c, user["school_id"], entries, tid)
+        if internal:
+            raise HTTPException(409, "Resolve timetable conflicts before publishing", )
+        current = c.execute(
+            "SELECT id FROM sh_timetables WHERE school_id=? AND status='published'", (user["school_id"],),
+        ).fetchall()
+        current_ids = {int(r[0]) for r in current}
+        # Only the timetable being published is excluded.  Excluding every
+        # published timetable here would hide the very conflicts this check is
+        # meant to find.  Replacement is explicit; an ordinary publish cannot
+        # silently archive a conflicting published schedule.
+        external = _timetable_conflicts(
+            c, user["school_id"], entries, tid, include_published=True, exclude_timetable_ids={tid},
+        )
+        replace_requested = payload.get("replace_published", False)
+        if not isinstance(replace_requested, bool):
+            raise HTTPException(400, "replace_published must be a boolean")
+        if external and not replace_requested:
+            raise HTTPException(409, "Another published timetable has conflicting allocations; unpublish it or explicitly replace it")
+        replaced_ids = sorted(current_ids - {tid}) if replace_requested else []
+        c.execute("UPDATE sh_timetables SET status='archived' WHERE school_id=? AND status='published' AND id<>?", (user["school_id"], tid))
+        c.execute("UPDATE sh_timetables SET status='published',published_at=? WHERE id=?", (core.now_iso(), tid))
         affected = set()
         for e in entries:
             affected.add(e["teacher_id"])
             affected.update(r[0] for r in c.execute(
-                "SELECT student_id FROM sh_enrollments WHERE class_id=? AND active=1", (e["class_id"],),
+                "SELECT student_id FROM sh_enrollments WHERE school_id=? AND class_id=? AND active=1", (user["school_id"], e["class_id"]),
+            ))
+            affected.update(r[0] for r in c.execute(
+                "SELECT parent_id FROM sh_parent_links WHERE school_id=? AND active=1 AND student_id IN (SELECT student_id FROM sh_enrollments WHERE school_id=? AND class_id=? AND active=1)",
+                (user["school_id"], user["school_id"], e["class_id"]),
             ))
             if e["class_teacher"]:
                 _set_class_teacher(c, e["class_id"], e["teacher_id"])
         for uid in affected:
             recipient = _user_row(c, user["school_id"], uid)
-            _notify(c, user["school_id"], [uid], "Timetable updated", f"{t['name']} is now published.", "/student" if recipient["role"] == "student" else "/teacher")
+            _notify(c, user["school_id"], [uid], "Timetable updated", f"{t['name']} is now published.",
+                    "/student" if recipient["role"] in {"student", *PARENT_ROLES} else "/teacher")
         _audit(c, user, "Published timetable", t["name"])
-    return {"ok": True, "affected_users": len(affected)}
+    return {"ok": True, "affected_users": len(affected), "conflicts": [], "replaced_timetable_ids": replaced_ids}
+
+
+@router.post("/timetables/{tid}/unpublish")
+def unpublish_timetable(tid: int, user=Depends(school_user)):
+    if not _has_permission(user, "manage_timetable"):
+        raise HTTPException(403, "You cannot unpublish timetables")
+    with core.db() as c:
+        t = c.execute("SELECT * FROM sh_timetables WHERE id=? AND school_id=?", (tid, user["school_id"])).fetchone()
+        if not t:
+            raise HTTPException(404, "Timetable not found")
+        if t["status"] != "published":
+            raise HTTPException(400, "Only a published timetable can be unpublished")
+        # Keep published_at as the historical publication timestamp.  Clearing
+        # it would erase the audit trail when a schedule is withdrawn.
+        c.execute("UPDATE sh_timetables SET status='unpublished' WHERE id=?", (tid,))
+        _audit(c, user, "Unpublished timetable", t["name"])
+    return {"ok": True}
+
+
+@router.post("/timetables/{tid}/entries/{entry_id}/substitute")
+def substitute_timetable_teacher(tid: int, entry_id: int, payload: dict = Body(...), user=Depends(school_user)):
+    if not _has_permission(user, "manage_timetable"):
+        raise HTTPException(403, "You cannot change teacher allocations")
+    try:
+        new_teacher_id = int(payload.get("new_teacher_id") or 0)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Choose a valid replacement teacher")
+    reason = str(payload.get("reason") or "Teacher substitution").strip()[:500]
+    with core.db() as c:
+        t = c.execute("SELECT * FROM sh_timetables WHERE id=? AND school_id=?", (tid, user["school_id"])).fetchone()
+        entry = c.execute("SELECT * FROM sh_timetable_entries WHERE id=? AND timetable_id=? AND school_id=?",
+                          (entry_id, tid, user["school_id"])).fetchone()
+        if not t or not entry:
+            raise HTTPException(404, "Timetable entry not found")
+        if t["status"] not in {"draft", "published"}:
+            raise HTTPException(400, "Historical timetables cannot be edited; create a new draft")
+        teacher = _user_row(c, user["school_id"], new_teacher_id)
+        if not _is_teaching_staff(teacher["role"]):
+            raise HTTPException(400, "Choose an active staff member")
+
+        if t["status"] == "published":
+            # Never rewrite a published snapshot.  Copy it to a draft, apply the
+            # substitution there, and let the normal publish workflow review and
+            # publish the revision.
+            source_entries = [dict(r) for r in c.execute(
+                "SELECT * FROM sh_timetable_entries WHERE timetable_id=? ORDER BY id", (tid,),
+            )]
+            draft_id = c.execute(
+                "INSERT INTO sh_timetables(school_id,name,created_by,created_at) VALUES(?,?,?,?)",
+                (user["school_id"], f"{t['name']} · revision"[:120], user["id"], core.now_iso()),
+            ).lastrowid
+            copied = []
+            draft_entry_id = None
+            for source in source_entries:
+                replacement = new_teacher_id if source["id"] == entry_id else source["teacher_id"]
+                new_id = c.execute(
+                    """INSERT INTO sh_timetable_entries(school_id,timetable_id,class_id,teacher_id,subject,weekday,start,end,room,class_teacher)
+                       VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                    (user["school_id"], draft_id, source["class_id"], replacement, source["subject"], source["weekday"],
+                     source["start"], source["end"], source["room"], source["class_teacher"]),
+                ).lastrowid
+                copied.append({**source, "id": new_id, "teacher_id": replacement})
+                if source["id"] == entry_id:
+                    draft_entry_id = new_id
+            conflicts = _timetable_conflicts(c, user["school_id"], copied, draft_id)
+            if any(x["kind"] == "teacher" and draft_entry_id in x["entry_ids"] for x in conflicts):
+                raise HTTPException(409, "The replacement teacher already has an overlapping lesson")
+            published_clashes = _timetable_conflicts(
+                c, user["school_id"], copied, draft_id, include_published=True,
+                exclude_timetable_ids={tid, draft_id},
+            )
+            if any(x["kind"] == "teacher" and draft_entry_id in x["entry_ids"] for x in published_clashes):
+                raise HTTPException(409, "The replacement teacher has a conflicting published lesson")
+            c.execute(
+                """INSERT INTO sh_timetable_substitutions(school_id,timetable_id,entry_id,old_teacher_id,new_teacher_id,reason,created_by,created_at)
+                   VALUES(?,?,?,?,?,?,?,?)""",
+                (user["school_id"], draft_id, draft_entry_id, entry["teacher_id"], new_teacher_id, reason, user["id"], core.now_iso()),
+            )
+            _audit(c, user, "Created timetable revision", f"published #{tid} → draft #{draft_id}; entry #{entry_id}")
+            return {"ok": True, "status": "draft", "draft_id": draft_id, "entry_id": draft_entry_id,
+                    "conflicts": conflicts, "message": "Published timetable preserved; revision saved as a draft."}
+
+        updated = dict(entry)
+        updated["teacher_id"] = new_teacher_id
+        others = [dict(r) for r in c.execute(
+            "SELECT * FROM sh_timetable_entries WHERE timetable_id=? AND id<>?", (tid, entry_id),
+        )]
+        clashes = [x for x in _timetable_conflicts(c, user["school_id"], [updated, *others], tid)
+                   if x["kind"] == "teacher" and entry_id in x["entry_ids"]]
+        if clashes:
+            raise HTTPException(409, "The replacement teacher already has an overlapping lesson")
+        published_clashes = _timetable_conflicts(c, user["school_id"], [updated], tid,
+                                                  include_published=True, exclude_timetable_ids={tid})
+        if any(x["kind"] == "teacher" for x in published_clashes):
+            raise HTTPException(409, "The replacement teacher has a conflicting published lesson")
+        c.execute("UPDATE sh_timetable_entries SET teacher_id=? WHERE id=? AND school_id=?", (new_teacher_id, entry_id, user["school_id"]))
+        c.execute(
+            """INSERT INTO sh_timetable_substitutions(school_id,timetable_id,entry_id,old_teacher_id,new_teacher_id,reason,created_by,created_at)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            (user["school_id"], tid, entry_id, entry["teacher_id"], new_teacher_id, reason, user["id"], core.now_iso()),
+        )
+        # Draft changes are not student-facing until the draft is published.
+        _notify(c, user["school_id"], {entry["teacher_id"], new_teacher_id},
+                "Draft teacher substitution", f"{entry['subject']}: {reason}", "/teacher")
+        _audit(c, user, "Substituted timetable teacher", f"entry #{entry_id}: {entry['teacher_id']} → {new_teacher_id}")
+    return {"ok": True, "status": "draft"}
 
 
 @router.delete("/timetables/{tid}")
 def delete_timetable(tid: int, user=Depends(school_user)):
-    if not _can_manage_all(user):
+    if not _has_permission(user, "manage_timetable"):
         raise HTTPException(403, "You cannot manage timetables")
     with core.db() as c:
         t = c.execute("SELECT * FROM sh_timetables WHERE id=? AND school_id=?", (tid, user["school_id"])).fetchone()
@@ -1184,7 +2512,10 @@ def delete_timetable(tid: int, user=Depends(school_user)):
 # --------------------------------------------------------------------- learning
 @router.post("/assignments")
 def create_assignment(payload: dict = Body(...), user=Depends(school_user)):
-    class_id = int(payload.get("class_id") or 0)
+    try:
+        class_id = int(payload.get("class_id") or 0)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Choose a valid class")
     with core.db() as c:
         _class_row(c, user["school_id"], class_id)
         if not _can_manage_class(c, user, class_id):
@@ -1192,15 +2523,29 @@ def create_assignment(payload: dict = Body(...), user=Depends(school_user)):
         title = str(payload.get("title") or "").strip()
         if not title:
             raise HTTPException(400, "Assignment title is required")
+        try:
+            max_points = float(payload.get("max_points") or 100)
+            if not (0 < max_points <= 100000) or max_points != max_points or max_points in {float("inf"), float("-inf")}:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise HTTPException(400, "Maximum points must be a positive number")
+        due_date = str(payload.get("due_date") or "").strip()
+        if len(due_date) > 40:
+            raise HTTPException(400, "Use a valid assignment deadline")
+        if due_date:
+            try:
+                datetime.fromisoformat(due_date.replace("Z", "+00:00"))
+            except ValueError:
+                raise HTTPException(400, "Use a valid assignment deadline")
         aid = c.execute(
             """INSERT INTO sh_assignments(school_id,class_id,teacher_id,subject,title,description,due_date,max_points,created_at)
                VALUES(?,?,?,?,?,?,?,?,?)""",
             (user["school_id"], class_id, user["id"], str(payload.get("subject") or "General")[:100], title[:160],
-             str(payload.get("description") or "")[:5000], str(payload.get("due_date") or "")[:30],
-             max(0, float(payload.get("max_points") or 100)), core.now_iso()),
+             str(payload.get("description") or "")[:5000], due_date,
+             max_points, core.now_iso()),
         ).lastrowid
-        students = [r[0] for r in c.execute("SELECT student_id FROM sh_enrollments WHERE class_id=? AND active=1", (class_id,))]
-        _notify(c, user["school_id"], students, "New assignment: " + title, str(payload.get("due_date") or ""), "/student")
+        students = _student_and_parent_ids(c, user["school_id"], class_id)
+        _notify(c, user["school_id"], students, "New assignment: " + title, due_date, "/student")
         _audit(c, user, "Created assignment", title)
     return {"ok": True, "id": aid}
 
@@ -1213,11 +2558,28 @@ def update_assignment(aid: int, payload: dict = Body(...), user=Depends(school_u
             raise HTTPException(404, "Assignment not found")
         if not _can_manage_class(c, user, a["class_id"]):
             raise HTTPException(403, "You cannot edit this assignment")
+        title = str(payload.get("title") or a["title"]).strip()
+        if not title:
+            raise HTTPException(400, "Assignment title is required")
+        try:
+            max_points = float(payload.get("max_points", a["max_points"]))
+            if not (0 < max_points <= 100000) or max_points != max_points or max_points in {float("inf"), float("-inf")}:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise HTTPException(400, "Maximum points must be a positive number")
+        due_date = str(payload.get("due_date", a["due_date"]) or "").strip()
+        if len(due_date) > 40:
+            raise HTTPException(400, "Use a valid assignment deadline")
+        if due_date:
+            try:
+                datetime.fromisoformat(due_date.replace("Z", "+00:00"))
+            except ValueError:
+                raise HTTPException(400, "Use a valid assignment deadline")
         c.execute(
-            "UPDATE sh_assignments SET title=?,description=?,due_date=?,max_points=? WHERE id=?",
-            (str(payload.get("title") or a["title"])[:160], str(payload.get("description") or a["description"])[:5000],
-             str(payload.get("due_date") or a["due_date"])[:30], max(0, float(payload.get("max_points") or a["max_points"])), aid),
+            "UPDATE sh_assignments SET title=?,description=?,due_date=?,max_points=? WHERE id=? AND school_id=?",
+            (title[:160], str(payload.get("description", a["description"]) or "")[:5000], due_date, max_points, aid, user["school_id"]),
         )
+        _audit(c, user, "Updated assignment", f"assignment #{aid}")
     return {"ok": True}
 
 
@@ -1225,89 +2587,1000 @@ def update_assignment(aid: int, payload: dict = Body(...), user=Depends(school_u
 def create_submission(payload: dict = Body(...), user=Depends(school_user)):
     if user["role"] != "student":
         raise HTTPException(403, "Only students can submit work")
-    aid = int(payload.get("assignment_id") or 0)
+    try:
+        aid = int(payload.get("assignment_id") or 0)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Choose a valid assignment")
     content = str(payload.get("content") or "")
-    file_name = Path(str(payload.get("file_name") or "")).name
+    if len(content) > 10000:
+        raise HTTPException(400, "Submission text is too long")
+    file_name = Path(str(payload.get("file_name") or "")).name[:180]
     file_b64 = str(payload.get("file_base64") or "")
-    with core.db() as c:
-        a = c.execute("SELECT * FROM sh_assignments WHERE id=? AND school_id=?", (aid, user["school_id"])).fetchone()
-        if not a or not _enrolled(c, user["school_id"], a["class_id"], user["id"]):
-            raise HTTPException(403, "You are not enrolled in this assignment's class")
-        if not content.strip() and not file_b64:
-            raise HTTPException(400, "Write something or attach a project file")
-        stored = ""
-        content_type = str(payload.get("content_type") or "application/octet-stream")
-        size = 0
-        if file_b64:
-            ext = Path(file_name).suffix.lower()
-            if ext not in ALLOWED_FILE_EXT:
-                raise HTTPException(400, "This file type is not allowed")
-            try:
-                raw = base64.b64decode(file_b64, validate=True)
-            except Exception:
-                raise HTTPException(400, "The uploaded file could not be read")
-            size = len(raw)
-            if size > MAX_UPLOAD:
-                raise HTTPException(413, "Files must be 8 MB or smaller")
-            stored = f"{user['school_id']}-{secrets.token_hex(16)}{ext}"
-            path = UPLOAD_DIR / stored
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(raw)
-        old = c.execute(
-            "SELECT * FROM sh_submissions WHERE assignment_id=? AND student_id=?", (aid, user["id"]),
-        ).fetchone()
-        if old:
+    if file_b64.startswith("data:"):
+        if "," not in file_b64:
+            raise HTTPException(400, "The uploaded file could not be read")
+        file_b64 = file_b64.split(",", 1)[1]
+    new_file = None
+    try:
+        with core.db() as c:
+            a = c.execute("SELECT * FROM sh_assignments WHERE id=? AND school_id=?", (aid, user["school_id"])).fetchone()
+            if not a:
+                raise HTTPException(404, "Assignment not found")
+            _class_row(c, user["school_id"], a["class_id"])
+            if not _enrolled(c, user["school_id"], a["class_id"], user["id"]):
+                raise HTTPException(403, "You are not enrolled in this assignment's class")
+            old = c.execute(
+                "SELECT * FROM sh_submissions WHERE school_id=? AND assignment_id=? AND student_id=?",
+                (user["school_id"], aid, user["id"]),
+            ).fetchone()
+            if not content.strip() and not file_b64 and not (old and old["file_path"] and not payload.get("remove_file")):
+                raise HTTPException(400, "Write something or attach a project file")
+            stored, content_type, size = "", "", 0
+            if file_b64:
+                ext = Path(file_name).suffix.lower()
+                if not file_name or ext not in ALLOWED_FILE_EXT:
+                    raise HTTPException(400, "This file type is not allowed")
+                try:
+                    raw = base64.b64decode(file_b64, validate=True)
+                except Exception:
+                    raise HTTPException(400, "The uploaded file could not be read")
+                content_type = _safe_upload(raw, ext, str(payload.get("content_type") or ""))
+                size = len(raw)
+                stored = f"{user['school_id']}-{secrets.token_hex(16)}{ext}"
+                path = UPLOAD_DIR / stored
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(raw)
+                new_file = path
+            if old:
+                # The latest version already represents the previous submitted
+                # state.  Refresh its grade snapshot (if needed), rather than
+                # inserting a duplicate version on every resubmission.
+                latest = c.execute(
+                    "SELECT id FROM sh_submission_versions WHERE submission_id=? ORDER BY version DESC LIMIT 1",
+                    (old["id"],),
+                ).fetchone()
+                if not latest:
+                    c.execute(
+                        """INSERT INTO sh_submission_versions(submission_id,school_id,version,content,file_name,file_path,content_type,file_size,status,grade,feedback,graded_at,late,submitted_at,created_at)
+                           VALUES(?,?,1,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (old["id"], user["school_id"], old["content"], old["file_name"], old["file_path"], old["content_type"], old["file_size"], old["status"], old["grade"], old["feedback"], old["graded_at"], old["late"], old["submitted_at"], core.now_iso()),
+                    )
+                else:
+                    c.execute(
+                        """UPDATE sh_submission_versions SET content=?,file_name=?,file_path=?,content_type=?,file_size=?,status=?,grade=?,feedback=?,graded_at=?,late=?,submitted_at=?
+                           WHERE id=?""",
+                        (old["content"], old["file_name"], old["file_path"], old["content_type"], old["file_size"], old["status"], old["grade"], old["feedback"], old["graded_at"], old["late"], old["submitted_at"], latest["id"]),
+                    )
+                if file_b64 or payload.get("remove_file"):
+                    stored, content_type = (stored, content_type) if file_b64 else ("", "")
+                    size = size if file_b64 else 0
+                else:
+                    stored, content_type, size = old["file_path"], old["content_type"], old["file_size"]
+                now = core.now_iso()
+                late = 1 if _submission_is_late(a, now) else 0
+                status = "late_submitted" if late else "submitted"
+                c.execute(
+                    """UPDATE sh_submissions SET content=?,file_name=?,file_path=?,content_type=?,file_size=?,status=?,late=?,
+                       grade=NULL,feedback='',submitted_at=?,graded_at=NULL,graded_by=NULL WHERE id=? AND school_id=?""",
+                    (content[:10000], file_name[:180] if file_b64 or payload.get("remove_file") else old["file_name"], stored, content_type, size, status, late, now, old["id"], user["school_id"]),
+                )
+                sid = old["id"]
+            else:
+                now = core.now_iso()
+                late = 1 if _submission_is_late(a, now) else 0
+                status = "late_submitted" if late else "submitted"
+                sid = c.execute(
+                    """INSERT INTO sh_submissions(school_id,assignment_id,student_id,content,file_name,file_path,content_type,file_size,status,late,submitted_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                    (user["school_id"], aid, user["id"], content[:10000], file_name if file_b64 else "", stored, content_type, size, status, late, now),
+                ).lastrowid
+            current = c.execute("SELECT * FROM sh_submissions WHERE id=?", (sid,)).fetchone()
+            version = c.execute("SELECT COALESCE(MAX(version),0)+1 FROM sh_submission_versions WHERE submission_id=?", (sid,)).fetchone()[0]
             c.execute(
-                """UPDATE sh_submissions SET content=?,file_name=?,file_path=?,content_type=?,file_size=?,status='submitted',
-                   grade=NULL,feedback='',submitted_at=?,graded_at=NULL,graded_by=NULL WHERE id=?""",
-                (content[:10000], file_name[:180], stored, content_type, size, core.now_iso(), old["id"]),
+                """INSERT INTO sh_submission_versions(submission_id,school_id,version,content,file_name,file_path,content_type,file_size,status,grade,feedback,graded_at,late,submitted_at,created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (sid, user["school_id"], version, current["content"], current["file_name"], current["file_path"], current["content_type"], current["file_size"], current["status"], current["grade"], current["feedback"], current["graded_at"], current["late"], current["submitted_at"], core.now_iso()),
             )
-            sid = old["id"]
-        else:
-            sid = c.execute(
-                """INSERT INTO sh_submissions(school_id,assignment_id,student_id,content,file_name,file_path,content_type,file_size,submitted_at)
-                   VALUES(?,?,?,?,?,?,?,?,?)""",
-                (user["school_id"], aid, user["id"], content[:10000], file_name[:180], stored, content_type, size, core.now_iso()),
-            ).lastrowid
-        teachers = [r[0] for r in c.execute(
-            "SELECT teacher_id FROM sh_teacher_assignments WHERE class_id=? AND active=1 UNION SELECT class_teacher_id FROM sh_classes WHERE id=? AND class_teacher_id IS NOT NULL",
-            (a["class_id"], a["class_id"]),
-        )]
-        _notify(c, user["school_id"], teachers, "New submission: " + a["title"], user["full_name"], "/teacher")
-    return {"ok": True, "id": sid}
+            teachers = {int(r[0]) for r in c.execute(
+                """SELECT teacher_id FROM sh_teacher_assignments WHERE school_id=? AND class_id=? AND active=1
+                   UNION SELECT class_teacher_id FROM sh_classes WHERE school_id=? AND id=? AND class_teacher_id IS NOT NULL""",
+                (user["school_id"], a["class_id"], user["school_id"], a["class_id"]),
+            )}
+            _notify(c, user["school_id"], teachers, "New submission: " + a["title"], user["full_name"] + (" (late)" if late else ""), "/teacher")
+            _audit(c, user, "Submitted assignment", f"assignment #{aid}, submission #{sid}, late={late}")
+        return {"ok": True, "id": sid, "late": bool(late)}
+    except Exception:
+        if new_file:
+            try: new_file.unlink()
+            except OSError: pass
+        raise
 
 
 @router.put("/submissions/{sid}")
 def grade_submission(sid: int, payload: dict = Body(...), user=Depends(school_user)):
     with core.db() as c:
         s = _submission_access(c, user, sid)
-        if user["role"] == "student" or not _can_manage_class(c, user, s["class_id"]):
+        if not _can_manage_grading(c, user, s["class_id"]):
             raise HTTPException(403, "You cannot mark this submission")
-        grade = payload.get("grade")
-        if grade is None or not 0 <= float(grade) <= float(s["max_points"] or 100):
+        try:
+            grade = float(payload.get("grade"))
+            if not (0 <= grade <= float(s["max_points"] or 100)) or grade != grade or grade in {float("inf"), float("-inf")}:
+                raise ValueError
+        except (TypeError, ValueError):
             raise HTTPException(400, "Grade must be between zero and the assignment's maximum")
+        feedback = str(payload.get("feedback") or "")[:5000]
+        reason = str(payload.get("reason") or "Teacher review").strip()[:500]
         c.execute(
-            "UPDATE sh_submissions SET grade=?,feedback=?,status='graded',graded_at=?,graded_by=? WHERE id=?",
-            (float(grade), str(payload.get("feedback") or "")[:5000], core.now_iso(), user["id"], sid),
+            """INSERT INTO sh_submission_grade_events(submission_id,school_id,old_grade,new_grade,old_feedback,new_feedback,edited_by,reason,created_at)
+               VALUES(?,?,?,?,?,?,?,?,?)""",
+            (sid, user["school_id"], s["grade"], grade, s["feedback"], feedback, user["id"], reason, core.now_iso()),
         )
-        _notify(c, user["school_id"], [s["student_id"]], "Your work was graded: " + s["title"],
-                f"Score: {float(grade)} / {s['max_points'] or 100}", "/student")
-        _audit(c, user, "Graded submission", f"submission #{sid}")
-    return {"ok": True}
+        graded_at = core.now_iso()
+        c.execute(
+            "UPDATE sh_submissions SET grade=?,feedback=?,status='graded',graded_at=?,graded_by=? WHERE id=? AND school_id=?",
+            (grade, feedback, graded_at, user["id"], sid, user["school_id"]),
+        )
+        # Keep the latest submitted-version snapshot in sync with the current
+        # grade; the grade-events table retains every earlier value.
+        c.execute(
+            """UPDATE sh_submission_versions SET grade=?,feedback=?,status='graded',graded_at=?
+               WHERE id=(SELECT id FROM sh_submission_versions WHERE submission_id=? ORDER BY version DESC LIMIT 1)""",
+            (grade, feedback, graded_at, sid),
+        )
+        parent_ids = [r[0] for r in c.execute(
+            "SELECT parent_id FROM sh_parent_links WHERE school_id=? AND active=1 AND student_id=?", (user["school_id"], s["student_id"]),
+        )]
+        recipients = [s["student_id"], *parent_ids]
+        _notify(c, user["school_id"], recipients, "Your work was graded: " + s["title"],
+                f"Score: {grade:g} / {s['max_points'] or 100}", "/student")
+        _audit(c, user, "Graded submission", f"submission #{sid}: {grade:g}")
+    # Keep official feedback in LearnLive's separate encrypted academic-record
+    # store.  This is not a shared knowledge document and never changes a grade.
+    try:
+        from app import learn_live_core as _learn_live_core
+        _learn_live_core.record_school_hub_grade(
+            user["school_id"], s["student_id"],
+            {"id": s["assignment_id"], "title": s["title"], "class_id": s["class_id"]},
+            grade, feedback, user["id"],
+        )
+    except Exception as error:
+        # Grading remains available if the optional learning store is offline;
+        # the failure is visible to operators rather than silently claiming a
+        # successful AI/academic-record integration.
+        print(f"LearnLive academic feedback was not recorded: {error}")
+    return {"ok": True, "grade": grade}
 
 
 @router.get("/submissions/{sid}/file")
 def submission_file(sid: int, user=Depends(school_user)):
     with core.db() as c:
-        s = _submission_access(c, user, sid)
-        if not s["file_path"]:
-            raise HTTPException(404, "No file attached")
-        path = (UPLOAD_DIR / Path(s["file_path"]).name).resolve()
-        if UPLOAD_DIR.resolve() not in path.parents or not path.is_file():
-            raise HTTPException(404, "File not found")
-        return FileResponse(path, filename=s["file_name"] or path.name, media_type=s["content_type"] or "application/octet-stream",
-                            headers={"X-Content-Type-Options": "nosniff"})
+        return _submission_file_response(_submission_access(c, user, sid))
+
+
+@router.get("/submissions/{sid}/versions")
+def submission_versions(sid: int, user=Depends(school_user)):
+    with core.db() as c:
+        _submission_access(c, user, sid)
+        rows = c.execute(
+            """SELECT * FROM sh_submission_versions WHERE submission_id=? AND school_id=?
+               ORDER BY version""", (sid, user["school_id"]),
+        ).fetchall()
+        versions = []
+        for row in rows:
+            item = dict(row)
+            item.pop("file_path", None)
+            item["has_file"] = bool(row["file_path"])
+            versions.append(item)
+        return versions
+
+
+@router.get("/submissions/{sid}/versions/{version}/file")
+def submission_version_file(sid: int, version: int, user=Depends(school_user)):
+    with core.db() as c:
+        _submission_access(c, user, sid)
+        row = c.execute(
+            """SELECT * FROM sh_submission_versions WHERE submission_id=? AND school_id=? AND version=?""",
+            (sid, user["school_id"], version),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Submission version not found")
+        return _submission_file_response(row)
+
+
+@router.get("/submissions/{sid}/grades")
+def submission_grade_events(sid: int, user=Depends(school_user)):
+    with core.db() as c:
+        _submission_access(c, user, sid)
+        return [dict(r) for r in c.execute(
+            """SELECT id,submission_id,school_id,old_grade,new_grade,old_feedback,new_feedback,edited_by,reason,created_at
+               FROM sh_submission_grade_events WHERE submission_id=? AND school_id=? ORDER BY id""",
+            (sid, user["school_id"]),
+        )]
+
+
+# --------------------------------------------------------------------- school finance and M-Pesa
+def _can_access_finance_student(c, user: dict, student_id: int) -> bool:
+    if _has_permission(user, "manage_finance"): return True
+    if user["role"] == "student": return user["id"] == student_id
+    if user["role"] in PARENT_ROLES: return student_id in _linked_student_ids(c, user["school_id"], user["id"])
+    return False
+
+
+def _invoice_totals(c, invoice_id: int) -> dict:
+    row = c.execute(
+        """SELECT i.*,
+           COALESCE((SELECT SUM(amount) FROM sh_payments p WHERE p.invoice_id=i.id AND p.status='paid'),0) AS paid,
+           COALESCE((SELECT SUM(amount) FROM sh_payments p WHERE p.invoice_id=i.id AND p.status IN ('pending','reconciliation_required')),0) AS pending,
+           COALESCE((SELECT SUM(amount) FROM sh_finance_adjustments a WHERE a.invoice_id=i.id AND a.kind='adjustment' AND a.status='approved'),0) AS adjustments,
+           COALESCE((SELECT SUM(amount) FROM sh_finance_adjustments a WHERE a.invoice_id=i.id AND a.kind='refund' AND a.status='paid'),0) AS refunds
+           FROM sh_invoices i WHERE i.id=?""", (invoice_id,),
+    ).fetchone()
+    if not row: raise HTTPException(404, "Invoice not found")
+    d = dict(row)
+    d["balance"] = max(0, float(d["amount"]) - float(d["paid"]) - float(d["adjustments"]) + float(d["refunds"]))
+    d["available_for_payment"] = max(0, d["balance"] - float(d["pending"]))
+    return d
+
+
+def _refresh_invoice(c, invoice_id: int):
+    d = _invoice_totals(c, invoice_id)
+    paid_or_adjusted = float(d["paid"]) + float(d["adjustments"]) - float(d["refunds"])
+    status = "paid" if d["balance"] <= 0 and paid_or_adjusted > 0 else ("partial" if paid_or_adjusted > 0 else "issued")
+    c.execute("UPDATE sh_invoices SET status=? WHERE id=?", (status, invoice_id))
+    return status
+
+
+def _new_invoice(c, school_id: int, student_id: int, description: str, amount, due_date: str,
+                 issued_by: int, fee_structure_id=None) -> int:
+    try: value = float(amount)
+    except (TypeError, ValueError): raise HTTPException(400, "Invoice amount must be numeric")
+    if not (0 < value <= 100000000) or value != value or value in {float("inf"), float("-inf")}:
+        raise HTTPException(400, "Invoice amount must be positive")
+    student = c.execute("SELECT * FROM sh_users WHERE id=? AND school_id=? AND active=1 AND role='student'", (student_id, school_id)).fetchone()
+    if not student: raise HTTPException(400, "Choose an active student in this school")
+    if fee_structure_id and not c.execute("SELECT 1 FROM sh_fee_structures WHERE id=? AND school_id=?", (fee_structure_id, school_id)).fetchone():
+        raise HTTPException(400, "Fee structure not found in this school")
+    temporary = "TMP-" + secrets.token_hex(12)
+    iid = c.execute(
+        """INSERT INTO sh_invoices(school_id,student_id,fee_structure_id,invoice_number,description,amount,due_date,status,issued_by,issued_at)
+           VALUES(?,?,?,?,?,?,?,'issued',?,?)""",
+        (school_id, student_id, fee_structure_id, temporary, description[:240] or "School fees", value, due_date[:10], issued_by, core.now_iso()),
+    ).lastrowid
+    number = f"INV-{school_id:04d}-{iid:06d}"
+    c.execute("UPDATE sh_invoices SET invoice_number=? WHERE id=?", (number, iid))
+    c.execute("INSERT INTO sh_invoice_items(invoice_id,description,amount) VALUES(?,?,?)", (iid, description[:240] or "School fees", value))
+    return iid
+
+
+def _invoice_for_user(c, user: dict, invoice_id: int):
+    row = c.execute("SELECT * FROM sh_invoices WHERE id=? AND school_id=?", (invoice_id, user["school_id"])).fetchone()
+    if not row or not _can_access_finance_student(c, user, row["student_id"]): raise HTTPException(404, "Invoice not found")
+    return row
+
+
+def _payment_for_user(c, user: dict, payment_id: int):
+    row = c.execute("SELECT * FROM sh_payments WHERE id=? AND school_id=?", (payment_id, user["school_id"])).fetchone()
+    if not row or not _can_access_finance_student(c, user, row["student_id"]): raise HTTPException(404, "Payment not found")
+    return row
+
+
+def _public_payment(row) -> dict:
+    d = dict(row); d.pop("idempotency_key", None)
+    return d
+
+
+def _mpesa_public_config(row) -> dict:
+    if not row: return {"configured": False, "environment": "sandbox"}
+    return {
+        "configured": bool(row["consumer_key_encrypted"] and row["consumer_secret_encrypted"] and row["passkey_encrypted"] and row["shortcode"]),
+        "environment": row["environment"], "shortcode": row["shortcode"], "till_number": row["till_number"],
+        "account_reference": row["account_reference"], "public_url": row["public_url"],
+        "callback_configured": bool(row["callback_token_hash"]), "updated_at": row["updated_at"],
+    }
+
+
+@router.get("/finance/mpesa")
+def get_mpesa_settings(user=Depends(school_user)):
+    if not _has_permission(user, "manage_finance"): raise HTTPException(403, "You cannot view M-Pesa settings")
+    with core.db() as c: return _mpesa_public_config(_mpesa_row(c, user["school_id"]))
+
+
+@router.put("/finance/mpesa")
+def update_mpesa_settings(payload: dict = Body(...), user=Depends(school_user)):
+    if not _has_permission(user, "manage_finance"): raise HTTPException(403, "You cannot configure M-Pesa")
+    environment = str(payload.get("environment") or "sandbox")
+    if environment not in {"sandbox", "live"}: raise HTTPException(400, "Choose sandbox or live")
+    public_url = str(payload.get("public_url") or "").strip().rstrip("/")
+    if not public_url.startswith("https://") and not public_url.startswith(("http://localhost", "http://127.0.0.1")):
+        raise HTTPException(400, "Use an HTTPS public URL for M-Pesa callbacks")
+    shortcode = str(payload.get("shortcode") or "").strip()
+    if not shortcode: raise HTTPException(400, "Business shortcode is required")
+    with core.db() as c:
+        old = _mpesa_row(c, user["school_id"])
+        def encrypted(field: str, key: str) -> str:
+            if key in payload:
+                value = str(payload.get(key) or "").strip()
+                return _seal_secret(value) if value else ""
+            return old[field] if old else ""
+        consumer_key = encrypted("consumer_key_encrypted", "consumer_key")
+        consumer_secret = encrypted("consumer_secret_encrypted", "consumer_secret")
+        passkey = encrypted("passkey_encrypted", "passkey")
+        if not (consumer_key and consumer_secret and passkey):
+            raise HTTPException(400, "Consumer key, consumer secret and passkey are required")
+        callback_secret = encrypted("callback_secret_encrypted", "callback_secret")
+        raw_token = None
+        if not old or not old["callback_token_hash"] or payload.get("rotate_callback"):
+            raw_token = secrets.token_urlsafe(36)
+            token_hash = _hash_token(raw_token)
+            token_encrypted = _seal_secret(raw_token)
+        else:
+            token_hash, token_encrypted = old["callback_token_hash"], old["callback_token_encrypted"]
+        c.execute(
+            """INSERT INTO sh_school_mpesa(school_id,environment,shortcode,till_number,account_reference,public_url,
+               consumer_key_encrypted,consumer_secret_encrypted,passkey_encrypted,callback_secret_encrypted,
+               callback_token_hash,callback_token_encrypted,updated_at,updated_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(school_id) DO UPDATE SET environment=excluded.environment,shortcode=excluded.shortcode,
+               till_number=excluded.till_number,account_reference=excluded.account_reference,public_url=excluded.public_url,
+               consumer_key_encrypted=excluded.consumer_key_encrypted,consumer_secret_encrypted=excluded.consumer_secret_encrypted,
+               passkey_encrypted=excluded.passkey_encrypted,callback_secret_encrypted=excluded.callback_secret_encrypted,
+               callback_token_hash=excluded.callback_token_hash,callback_token_encrypted=excluded.callback_token_encrypted,
+               updated_at=excluded.updated_at,updated_by=excluded.updated_by""",
+            (user["school_id"], environment, shortcode[:30], str(payload.get("till_number") or "")[:30],
+             str(payload.get("account_reference") or "School Fees")[:12], public_url[:500], consumer_key, consumer_secret, passkey,
+             callback_secret, token_hash, token_encrypted, core.now_iso(), user["id"]),
+        )
+        _audit(c, user, "Configured school M-Pesa", f"environment={environment}; secrets not logged")
+        result = _mpesa_public_config(_mpesa_row(c, user["school_id"]))
+        if raw_token:
+            result["callback_url"] = f"{public_url}/api/school-hub/mpesa/callback/{raw_token}"
+            result["callback_token_issued_once"] = True
+        return result
+
+
+@router.get("/finance/fee-structures")
+def list_fee_structures(user=Depends(school_user)):
+    if not _has_permission(user, "manage_finance"): raise HTTPException(403, "You cannot view fee structures")
+    with core.db() as c:
+        return [dict(r) for r in c.execute("SELECT * FROM sh_fee_structures WHERE school_id=? ORDER BY id DESC", (user["school_id"],))]
+
+
+@router.post("/finance/fee-structures")
+def create_fee_structure(payload: dict = Body(...), user=Depends(school_user)):
+    if not _has_permission(user, "manage_finance"): raise HTTPException(403, "You cannot create fee structures")
+    name = str(payload.get("name") or "").strip()
+    try: amount = float(payload.get("amount"))
+    except (TypeError, ValueError): raise HTTPException(400, "Amount must be numeric")
+    if not name or not (0 < amount <= 100000000) or amount != amount: raise HTTPException(400, "Enter a name and positive amount")
+    class_id = int(payload.get("class_id") or 0) or None
+    term_id = int(payload.get("term_id") or 0)
+    with core.db() as c:
+        if class_id: _class_row(c, user["school_id"], class_id)
+        if term_id and not c.execute("SELECT 1 FROM sh_terms WHERE id=? AND school_id=?", (term_id, user["school_id"])).fetchone():
+            raise HTTPException(400, "Term not found")
+        fid = c.execute(
+            """INSERT INTO sh_fee_structures(school_id,name,class_id,term_id,academic_year,amount,due_date,active,created_by,created_at)
+               VALUES(?,?,?,?,?,?,?,1,?,?)""",
+            (user["school_id"], name[:160], class_id, term_id, str(payload.get("academic_year") or "")[:40], amount,
+             str(payload.get("due_date") or "")[:10], user["id"], core.now_iso()),
+        ).lastrowid
+        _audit(c, user, "Created fee structure", name)
+    return {"ok": True, "id": fid}
+
+
+@router.post("/finance/fee-structures/{fid}/assign")
+def assign_fee_structure(fid: int, payload: dict = Body(...), user=Depends(school_user)):
+    if not _has_permission(user, "manage_finance"): raise HTTPException(403, "You cannot assign fees")
+    student_ids = payload.get("student_ids") or []
+    if not isinstance(student_ids, list) or not student_ids: raise HTTPException(400, "Choose students")
+    with core.db() as c:
+        fee = c.execute("SELECT * FROM sh_fee_structures WHERE id=? AND school_id=? AND active=1", (fid, user["school_id"])).fetchone()
+        if not fee: raise HTTPException(404, "Fee structure not found")
+        created = []
+        for raw_id in student_ids:
+            sid = int(raw_id)
+            student = c.execute("SELECT * FROM sh_users WHERE id=? AND school_id=? AND active=1 AND role='student'", (sid, user["school_id"])).fetchone()
+            if not student: raise HTTPException(400, "Choose students from this school")
+            if fee["class_id"] and not _enrolled(c, user["school_id"], fee["class_id"], sid): continue
+            existing = c.execute("SELECT id FROM sh_invoices WHERE school_id=? AND fee_structure_id=? AND student_id=?", (user["school_id"], fid, sid)).fetchone()
+            if existing: continue
+            iid = _new_invoice(c, user["school_id"], sid, fee["name"], fee["amount"], fee["due_date"], user["id"], fid)
+            created.append(iid)
+        _audit(c, user, "Assigned fee structure", f"fee #{fid}: {len(created)} invoices")
+    return {"ok": True, "invoices": created}
+
+
+@router.post("/finance/invoices")
+def create_invoice(payload: dict = Body(...), user=Depends(school_user)):
+    if not _has_permission(user, "manage_finance"): raise HTTPException(403, "You cannot create invoices")
+    try: sid = int(payload.get("student_id") or 0)
+    except (TypeError, ValueError): raise HTTPException(400, "Choose a student")
+    with core.db() as c:
+        iid = _new_invoice(c, user["school_id"], sid, str(payload.get("description") or "School fees"),
+                           payload.get("amount"), str(payload.get("due_date") or "")[:10], user["id"],
+                           int(payload["fee_structure_id"]) if payload.get("fee_structure_id") else None)
+        _audit(c, user, "Created invoice", f"invoice #{iid}")
+    return {"ok": True, "id": iid, "invoice_number": f"INV-{user['school_id']:04d}-{iid:06d}"}
+
+
+@router.get("/finance/overview")
+def finance_overview(user=Depends(school_user)):
+    with core.db() as c:
+        if _has_permission(user, "manage_finance"):
+            invoices = [dict(r) for r in c.execute("SELECT * FROM sh_invoices WHERE school_id=? ORDER BY id DESC LIMIT 300", (user["school_id"],))]
+        elif user["role"] == "student":
+            invoices = [dict(r) for r in c.execute("SELECT * FROM sh_invoices WHERE school_id=? AND student_id=? ORDER BY id DESC", (user["school_id"], user["id"]))]
+        elif user["role"] in PARENT_ROLES:
+            linked = _linked_student_ids(c, user["school_id"], user["id"])
+            if not linked: invoices = []
+            else:
+                marks = ",".join("?" for _ in linked)
+                invoices = [dict(r) for r in c.execute(f"SELECT * FROM sh_invoices WHERE school_id=? AND student_id IN ({marks}) ORDER BY id DESC", [user["school_id"], *sorted(linked)])]
+        else:
+            raise HTTPException(403, "You cannot view school finance")
+        invoice_ids = [r["id"] for r in invoices]
+        enriched = []
+        for invoice in invoices:
+            d = _invoice_totals(c, invoice["id"])
+            d["student_name"] = c.execute("SELECT full_name FROM sh_users WHERE id=? AND school_id=?", (d["student_id"], user["school_id"])).fetchone()[0]
+            enriched.append(d)
+        payments = []
+        receipts = []
+        adjustments = []
+        if invoice_ids:
+            marks = ",".join("?" for _ in invoice_ids)
+            payments = [_public_payment(r) for r in c.execute(f"SELECT * FROM sh_payments WHERE school_id=? AND invoice_id IN ({marks}) ORDER BY id DESC LIMIT 300", [user["school_id"], *invoice_ids])]
+            receipts = [dict(r) for r in c.execute(f"SELECT r.* FROM sh_receipts r JOIN sh_payments p ON p.id=r.payment_id WHERE r.school_id=? AND p.invoice_id IN ({marks}) ORDER BY r.id DESC", [user["school_id"], *invoice_ids])]
+            adjustments = [dict(r) for r in c.execute(f"SELECT * FROM sh_finance_adjustments WHERE school_id=? AND invoice_id IN ({marks}) ORDER BY id DESC", [user["school_id"], *invoice_ids])]
+        return {"invoices": enriched, "payments": payments, "receipts": receipts, "adjustments": adjustments,
+                "summary": {"invoiced": sum(float(x["amount"]) for x in enriched), "paid": sum(float(x["paid"]) for x in enriched),
+                            "balance": sum(float(x["balance"]) for x in enriched)}}
+
+
+@router.get("/finance/invoices/{iid}")
+def invoice_details(iid: int, user=Depends(school_user)):
+    with core.db() as c:
+        invoice = _invoice_for_user(c, user, iid)
+        d = _invoice_totals(c, iid)
+        d["items"] = [dict(r) for r in c.execute("SELECT * FROM sh_invoice_items WHERE invoice_id=?", (iid,))]
+        d["payments"] = [_public_payment(r) for r in c.execute("SELECT * FROM sh_payments WHERE invoice_id=? AND school_id=? ORDER BY id DESC", (iid, user["school_id"]))]
+        d["receipts"] = [dict(r) for r in c.execute("SELECT r.* FROM sh_receipts r JOIN sh_payments p ON p.id=r.payment_id WHERE p.invoice_id=? AND r.school_id=?", (iid, user["school_id"]))]
+        return d
+
+
+def _mpesa_signature(secret: str, raw: bytes) -> str:
+    return hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+
+
+def _callback_response(description: str = "Accepted"):
+    return {"ResultCode": 0, "ResultDesc": description}
+
+
+@router.post("/finance/invoices/{iid}/pay")
+def request_invoice_payment(iid: int, payload: dict = Body(...), user=Depends(school_user)):
+    idempotency_key = str(payload.get("idempotency_key") or "").strip()
+    if not (8 <= len(idempotency_key) <= 200): raise HTTPException(400, "An idempotency key of 8–200 characters is required")
+    with core.db() as c:
+        invoice = _invoice_for_user(c, user, iid)
+        totals = _invoice_totals(c, iid)
+        try: amount = float(payload.get("amount", totals["available_for_payment"]))
+        except (TypeError, ValueError): raise HTTPException(400, "Payment amount must be numeric")
+        if not (0 < amount <= 100000000) or amount != amount or amount in {float("inf"), float("-inf")}:
+            raise HTTPException(400, "Payment amount must be positive")
+        try: phone = normalize_phone(str(payload.get("phone") or ""))
+        except ValueError as error: raise HTTPException(400, str(error)) from error
+        existing = c.execute("SELECT * FROM sh_payments WHERE school_id=? AND idempotency_key=?", (user["school_id"], idempotency_key)).fetchone()
+        if existing:
+            if existing["invoice_id"] == iid and abs(float(existing["amount"]) - amount) < 0.001 and existing["phone"] == phone:
+                return {"ok": True, "id": existing["id"], "status": existing["status"], "reference": existing["reference"], "idempotent_replay": True}
+            raise HTTPException(409, "This idempotency key was already used for a different payment")
+        if amount > totals["available_for_payment"] + 0.001:
+            raise HTTPException(400, "Payment exceeds the invoice's available balance")
+        mpesa = _mpesa_row(c, user["school_id"])
+        if not mpesa or not mpesa["callback_token_encrypted"] or not mpesa["public_url"]:
+            raise HTTPException(503, "M-Pesa and its callback URL must be configured first")
+        while True:
+            reference = (f"S{user['school_id']}I{iid}" + secrets.token_hex(2).upper())[-12:]
+            if not c.execute("SELECT 1 FROM sh_payments WHERE school_id=? AND reference=?", (user["school_id"], reference)).fetchone():
+                break
+        payment_id = c.execute(
+            """INSERT INTO sh_payments(school_id,invoice_id,student_id,amount,phone,reference,idempotency_key,status,requested_by,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,'pending',?,?,?)""",
+            (user["school_id"], iid, invoice["student_id"], amount, phone, reference, idempotency_key, user["id"], core.now_iso(), core.now_iso()),
+        ).lastrowid
+        callback_token = _open_secret(mpesa["callback_token_encrypted"])
+        callback_url = f"{mpesa['public_url']}/api/school-hub/mpesa/callback/{callback_token}"
+    with core.db() as c:
+        try:
+            client = _mpesa_client(c, user["school_id"])
+            provider = client.stk_push(phone=phone, amount=amount, reference=reference,
+                                       description=f"Invoice {invoice['invoice_number']}", callback_url=callback_url,
+                                       till=mpesa["till_number"])
+        except (DarajaError, ValueError) as error:
+            c.execute("UPDATE sh_payments SET last_error=?,result_desc=?,updated_at=? WHERE id=?",
+                      (str(error)[:500], "STK request not confirmed; payment remains pending", core.now_iso(), payment_id))
+            raise HTTPException(502, f"M-Pesa did not confirm the request. Payment attempt #{payment_id} remains pending; no payment was recorded.") from error
+        c.execute(
+            """UPDATE sh_payments SET checkout_request_id=?,merchant_request_id=?,result_desc=?,updated_at=? WHERE id=? AND status='pending'""",
+            (provider.get("CheckoutRequestID", ""), provider.get("MerchantRequestID", ""), "STK push sent; awaiting verified callback", core.now_iso(), payment_id),
+        )
+    return {"ok": True, "id": payment_id, "status": "pending", "reference": reference,
+            "message": "STK prompt sent. No payment is complete until a verified callback is reconciled."}
+
+
+@router.get("/finance/payments/{pid}")
+def payment_details(pid: int, user=Depends(school_user)):
+    with core.db() as c:
+        payment = _payment_for_user(c, user, pid)
+        d = _public_payment(payment)
+        d["invoice"] = _invoice_totals(c, payment["invoice_id"])
+        d["receipt"] = c.execute("SELECT * FROM sh_receipts WHERE payment_id=? AND school_id=?", (pid, user["school_id"])).fetchone()
+        d["receipt"] = dict(d["receipt"]) if d["receipt"] else None
+        return d
+
+
+@router.post("/finance/payments/{pid}/reconcile")
+def reconcile_payment(pid: int, user=Depends(school_user)):
+    with core.db() as c:
+        payment = _payment_for_user(c, user, pid)
+        if payment["status"] == "paid": return {"ok": True, "status": "paid", "receipt_number": payment["receipt_number"]}
+        if not payment["checkout_request_id"]: raise HTTPException(400, "No provider checkout ID is available; the attempt is unconfirmed")
+        try: client = _mpesa_client(c, user["school_id"])
+        except HTTPException: raise
+        try: result = client.stk_query(payment["checkout_request_id"])
+        except DarajaError as error: raise HTTPException(502, f"Daraja reconciliation failed: {error}; status unchanged") from error
+        code = str(result.get("ResultCode") or "")
+        description = str(result.get("ResultDesc") or "")
+        status = payment["status"]
+        if code:
+            if code == "0":
+                # A successful query alone does not prove the receipt number/amount.
+                status = "reconciliation_required"
+            elif code == "1032": status = "cancelled"
+            else: status = "failed"
+        c.execute(
+            "UPDATE sh_payments SET status=?,result_code=?,result_desc=?,updated_at=? WHERE id=? AND status<>'paid'",
+            (status, code, description, core.now_iso(), pid),
+        )
+        _audit(c, user, "Reconciled M-Pesa attempt", f"payment #{pid}: {status or 'pending'}")
+    return {"ok": True, "status": status or "pending", "result_code": code, "result_desc": description,
+            "note": "A successful STK Query still requires the callback receipt and matching amount before payment is complete."}
+
+
+@router.post("/mpesa/callback/{token}")
+async def mpesa_callback(token: str, request: Request):
+    raw = await request.body()
+    if len(raw) > 1024 * 1024: raise HTTPException(413, "Callback is too large")
+    try: body = json.loads(raw)
+    except (TypeError, ValueError): raise HTTPException(400, "Invalid callback JSON")
+    with core.db() as c:
+        school = c.execute("SELECT * FROM sh_school_mpesa WHERE callback_token_hash=?", (_hash_token(token),)).fetchone()
+        if not school: raise HTTPException(404, "Callback not found")
+        signature = request.headers.get("x-school-hub-signature", "")
+        signed = False
+        if signature:
+            if not school["callback_secret_encrypted"]: raise HTTPException(401, "Callback signature is not configured")
+            secret = _open_secret(school["callback_secret_encrypted"])
+            supplied = signature.removeprefix("sha256=")
+            expected = _mpesa_signature(secret, raw)
+            if not hmac.compare_digest(supplied, expected): raise HTTPException(401, "Invalid callback signature")
+            signed = True
+        try: callback = body["Body"]["stkCallback"]
+        except (KeyError, TypeError): raise HTTPException(400, "Missing stkCallback")
+        checkout_id = str(callback.get("CheckoutRequestID") or "")
+        payment = c.execute("SELECT * FROM sh_payments WHERE school_id=? AND checkout_request_id=?", (school["school_id"], checkout_id)).fetchone()
+        if not payment: raise HTTPException(404, "Payment attempt not found")
+    # Native Daraja STK callbacks do not carry an HMAC header.  Confirm their
+    # result with STK Query before changing state; signed relay callbacks can be
+    # verified locally without another network request.
+    if not signed:
+        try:
+            with core.db() as c: client = _mpesa_client(c, school["school_id"])
+            query = client.stk_query(checkout_id)
+        except (DarajaError, HTTPException):
+            return _callback_response("Received; provider reconciliation is pending")
+        query_code = str(query.get("ResultCode") or "")
+        if not query_code or query_code != str(callback.get("ResultCode") or ""):
+            return _callback_response("Received; provider reconciliation is pending")
+    items = {str(i.get("Name")): i.get("Value") for i in (callback.get("CallbackMetadata") or {}).get("Item", [])}
+    code = str(callback.get("ResultCode") or "")
+    description = str(callback.get("ResultDesc") or "")
+    event_hash = hashlib.sha256(raw).hexdigest()
+    with core.db() as c:
+        payment = c.execute("SELECT * FROM sh_payments WHERE id=? AND school_id=?", (payment["id"], school["school_id"])).fetchone()
+        if not payment: raise HTTPException(404, "Payment attempt not found")
+        if payment["status"] == "paid":
+            if payment["receipt_number"] and payment["receipt_number"] == items.get("MpesaReceiptNumber"):
+                return _callback_response("Already processed")
+            raise HTTPException(409, "A different callback conflicts with the completed payment")
+        if payment["status"] in {"failed", "cancelled"}:
+            raise HTTPException(409, "A terminal payment attempt cannot be changed")
+        inserted = c.execute(
+            "INSERT OR IGNORE INTO sh_payment_events(payment_id,school_id,event_hash,event_type,received_at) VALUES(?,?,?,?,?)",
+            (payment["id"], school["school_id"], event_hash, "stk_callback", core.now_iso()),
+        )
+        if inserted.rowcount == 0: return _callback_response("Already processed")
+        result = "reconciliation_required"
+        if code == "0":
+            receipt = str(items.get("MpesaReceiptNumber") or "").strip()
+            try: callback_amount = Decimal(str(items.get("Amount")))
+            except (InvalidOperation, TypeError): callback_amount = Decimal("-1")
+            phone_ok = True
+            if items.get("PhoneNumber"):
+                try: phone_ok = normalize_phone(str(items["PhoneNumber"])) == payment["phone"]
+                except ValueError: phone_ok = False
+            reference_ok = not items.get("AccountReference") or str(items["AccountReference"]) == payment["reference"]
+            totals = _invoice_totals(c, payment["invoice_id"])
+            within_balance = float(callback_amount) + float(totals["paid"]) <= float(totals["amount"]) - float(totals["adjustments"]) + float(totals["refunds"]) + 0.001
+            if receipt and callback_amount == Decimal(str(payment["amount"])) and phone_ok and reference_ok and within_balance:
+                try:
+                    c.execute("INSERT INTO sh_receipts(school_id,payment_id,receipt_number,amount,issued_at) VALUES(?,?,?,?,?)",
+                              (school["school_id"], payment["id"], receipt, payment["amount"], core.now_iso()))
+                    c.execute(
+                        """UPDATE sh_payments SET status='paid',result_code=?,result_desc=?,receipt_number=?,paid_at=?,updated_at=?
+                           WHERE id=? AND status<>'paid'""",
+                        (code, description, receipt, core.now_iso(), core.now_iso(), payment["id"]),
+                    )
+                    _refresh_invoice(c, payment["invoice_id"])
+                    result = "paid"
+                    parents = [r[0] for r in c.execute("SELECT parent_id FROM sh_parent_links WHERE school_id=? AND active=1 AND student_id=?", (school["school_id"], payment["student_id"]))]
+                    _notify(c, school["school_id"], [payment["student_id"], *parents], "School fee payment received",
+                            f"{payment['amount']:g} KES · receipt {receipt}", "/student")
+                except sqlite3.IntegrityError:
+                    result = "reconciliation_required"
+            c.execute("UPDATE sh_payments SET status=?,result_code=?,result_desc=?,updated_at=? WHERE id=? AND status<>'paid'",
+                      (result, code, description if result == "reconciliation_required" else "Receipt verified", core.now_iso(), payment["id"]))
+        else:
+            result = "cancelled" if code == "1032" else "failed"
+            c.execute("UPDATE sh_payments SET status=?,result_code=?,result_desc=?,updated_at=? WHERE id=? AND status<>'paid'",
+                      (result, code, description, core.now_iso(), payment["id"]))
+        c.execute("UPDATE sh_payment_events SET result=? WHERE payment_id=? AND event_hash=?", (result, payment["id"], event_hash))
+        _audit(c, {"school_id": school["school_id"], "id": payment["requested_by"]}, "M-Pesa callback processed",
+               f"payment #{payment['id']}: {result}; checkout={checkout_id}")
+    return _callback_response("Accepted" if result in {"paid", "failed", "cancelled"} else "Received; reconciliation required")
+
+
+@router.post("/finance/adjustments")
+def create_finance_adjustment(payload: dict = Body(...), user=Depends(school_user)):
+    if not _has_permission(user, "manage_finance"): raise HTTPException(403, "You cannot adjust school finance")
+    try: iid = int(payload.get("invoice_id") or 0)
+    except (TypeError, ValueError): raise HTTPException(400, "Choose an invoice")
+    kind = str(payload.get("kind") or "adjustment")
+    if kind not in {"adjustment", "refund"}: raise HTTPException(400, "Choose adjustment or refund")
+    reason = str(payload.get("reason") or "").strip()
+    if not reason: raise HTTPException(400, "A reason is required")
+    try: amount = float(payload.get("amount"))
+    except (TypeError, ValueError): raise HTTPException(400, "Amount must be numeric")
+    if amount == 0 or amount != amount or amount in {float("inf"), float("-inf")} or (kind == "refund" and amount <= 0):
+        raise HTTPException(400, "Enter a valid adjustment amount")
+    with core.db() as c:
+        invoice = _invoice_for_user(c, user, iid)
+        status = "approved" if kind == "adjustment" else "requested"
+        aid = c.execute(
+            """INSERT INTO sh_finance_adjustments(school_id,invoice_id,student_id,kind,amount,reason,status,approved_by,created_at)
+               VALUES(?,?,?,?,?,?,?,?,?)""",
+            (user["school_id"], iid, invoice["student_id"], kind, amount, reason[:1000], status,
+             user["id"] if kind == "adjustment" else None, core.now_iso()),
+        ).lastrowid
+        if kind == "adjustment": _refresh_invoice(c, iid)
+        _audit(c, user, "Requested finance adjustment" if kind == "refund" else "Approved finance adjustment", f"invoice #{iid}: {kind} {amount:g}")
+    return {"ok": True, "id": aid, "status": status, "money_moved": False,
+            "note": "A refund request is only a ledger request until a real provider refund is confirmed."}
+
+
+@router.get("/finance/reports")
+def finance_reports(start: str = "", end: str = "", user=Depends(school_user)):
+    if not _has_permission(user, "manage_finance"): raise HTTPException(403, "You cannot view finance reports")
+    if start: date.fromisoformat(start)
+    if end: date.fromisoformat(end)
+    with core.db() as c:
+        sql = "SELECT * FROM sh_payments WHERE school_id=? AND status='paid'"
+        args: list = [user["school_id"]]
+        if start: sql += " AND paid_at>=?"; args.append(start)
+        if end: sql += " AND paid_at<=?"; args.append(end + " 23:59:59")
+        payments = [dict(r) for r in c.execute(sql + " ORDER BY paid_at", args)]
+        adjustments = [dict(r) for r in c.execute("SELECT * FROM sh_finance_adjustments WHERE school_id=? ORDER BY id", (user["school_id"],))]
+        return {"payments": payments, "adjustments": adjustments,
+                "summary": {"received": sum(float(p["amount"]) for p in payments), "payment_count": len(payments),
+                            "receipts": len({p["receipt_number"] for p in payments if p["receipt_number"]})}}
+
+
+# --------------------------------------------------------------------- grading, exams and report cards
+@router.get("/grading-schemes")
+def list_grading_schemes(user=Depends(school_user)):
+    with core.db() as c:
+        rows = [dict(r) for r in c.execute("SELECT * FROM sh_grading_schemes WHERE school_id=? ORDER BY id", (user["school_id"],))]
+        for row in rows: row["bands"] = json.loads(row["bands"] or "[]")
+        if not rows: rows = [_grading_scheme(c, user["school_id"])]
+        return rows
+
+
+@router.post("/grading-schemes")
+def create_grading_scheme(payload: dict = Body(...), user=Depends(school_user)):
+    if not (_has_permission(user, "manage_settings") or _has_permission(user, "manage_grading")):
+        raise HTTPException(403, "You cannot configure grading")
+    name = str(payload.get("name") or "Grading scheme").strip()
+    try: pass_mark = float(payload.get("pass_mark", 50))
+    except (TypeError, ValueError): raise HTTPException(400, "Pass mark must be numeric")
+    if not (0 <= pass_mark <= 100): raise HTTPException(400, "Pass mark must be between 0 and 100")
+    bands = _clean_grading_bands(payload.get("bands") or DEFAULT_GRADING_BANDS)
+    with core.db() as c:
+        sid = c.execute(
+            "INSERT INTO sh_grading_schemes(school_id,name,pass_mark,bands,active,created_by,created_at) VALUES(?,?,?,?,1,?,?)",
+            (user["school_id"], name[:120] or "Grading scheme", pass_mark, json.dumps(bands), user["id"], core.now_iso()),
+        ).lastrowid
+        _audit(c, user, "Created grading scheme", name)
+    return {"ok": True, "id": sid}
+
+
+@router.put("/grading-schemes/{sid}")
+def update_grading_scheme(sid: int, payload: dict = Body(...), user=Depends(school_user)):
+    if not (_has_permission(user, "manage_settings") or _has_permission(user, "manage_grading")):
+        raise HTTPException(403, "You cannot configure grading")
+    with core.db() as c:
+        scheme = c.execute("SELECT * FROM sh_grading_schemes WHERE id=? AND school_id=?", (sid, user["school_id"])).fetchone()
+        if not scheme: raise HTTPException(404, "Grading scheme not found")
+        name = str(payload.get("name") or scheme["name"]).strip()
+        try: pass_mark = float(payload.get("pass_mark", scheme["pass_mark"]))
+        except (TypeError, ValueError): raise HTTPException(400, "Pass mark must be numeric")
+        if not (0 <= pass_mark <= 100): raise HTTPException(400, "Pass mark must be between 0 and 100")
+        bands = _clean_grading_bands(payload.get("bands", json.loads(scheme["bands"] or "[]")))
+        active = 1 if payload.get("active", scheme["active"]) else 0
+        c.execute("UPDATE sh_grading_schemes SET name=?,pass_mark=?,bands=?,active=? WHERE id=?", (name[:120], pass_mark, json.dumps(bands), active, sid))
+        _audit(c, user, "Updated grading scheme", name)
+    return {"ok": True}
+
+
+@router.get("/exams")
+def list_exams(user=Depends(school_user)):
+    with core.db() as c:
+        class_ids = set(_visible_class_ids(c, user))
+        rows = []
+        for r in c.execute("SELECT * FROM sh_exams WHERE school_id=? ORDER BY exam_date DESC,id DESC", (user["school_id"],)):
+            if r["class_id"] not in class_ids and not _is_leadership(user) and not _has_permission(user, "view_all"):
+                continue
+            d = dict(r); d["class_name"] = _class_name(c, r["class_id"])
+            d["approved_results"] = c.execute("SELECT COUNT(*) FROM sh_exam_results WHERE exam_id=? AND approved=1", (r["id"],)).fetchone()[0]
+            rows.append(d)
+        return rows
+
+
+@router.post("/exams")
+def create_exam(payload: dict = Body(...), user=Depends(school_user)):
+    try: class_id = int(payload.get("class_id") or 0)
+    except (TypeError, ValueError): raise HTTPException(400, "Choose a class")
+    with core.db() as c:
+        _class_row(c, user["school_id"], class_id)
+        if not _can_manage_class(c, user, class_id): raise HTTPException(403, "You cannot create exams for this class")
+        title = str(payload.get("title") or payload.get("name") or "").strip()
+        exam_date = str(payload.get("exam_date") or payload.get("day") or "").strip()
+        if not title: raise HTTPException(400, "Exam title is required")
+        try: date.fromisoformat(exam_date)
+        except ValueError: raise HTTPException(400, "Use a valid exam date")
+        try: max_marks = float(payload.get("max_marks") or 100)
+        except (TypeError, ValueError): raise HTTPException(400, "Maximum marks must be numeric")
+        if not (0 < max_marks <= 100000) or max_marks != max_marks or max_marks in {float("inf"), float("-inf")}:
+            raise HTTPException(400, "Maximum marks must be positive")
+        term_id = int(payload.get("term_id") or 0)
+        if term_id:
+            term = c.execute("SELECT * FROM sh_terms WHERE id=? AND school_id=?", (term_id, user["school_id"])).fetchone()
+            if not term: raise HTTPException(400, "Term not found")
+            academic_year = term["academic_year"]
+        else:
+            academic_year = str(payload.get("academic_year") or "").strip()
+        scheme = _grading_scheme(c, user["school_id"], payload.get("grading_scheme_id"))
+        eid = c.execute(
+            """INSERT INTO sh_exams(school_id,class_id,term_id,academic_year,subject,title,exam_date,start_time,end_time,room,max_marks,grading_scheme_id,status,created_by,created_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?, 'draft',?,?)""",
+            (user["school_id"], class_id, term_id, academic_year[:40], str(payload.get("subject") or "General")[:100], title[:160], exam_date,
+             str(payload.get("start_time") or "")[:5], str(payload.get("end_time") or "")[:5], str(payload.get("room") or "")[:120], max_marks, scheme["id"], user["id"], core.now_iso()),
+        ).lastrowid
+        _audit(c, user, "Created exam", title)
+    return {"ok": True, "id": eid}
+
+
+@router.get("/exams/{eid}")
+def exam_details(eid: int, user=Depends(school_user)):
+    with core.db() as c:
+        exam = _exam_row(c, user, eid)
+        scheme = _grading_scheme(c, user["school_id"], exam["grading_scheme_id"])
+        results = []
+        linked = _linked_student_ids(c, user["school_id"], user["id"]) if user["role"] in PARENT_ROLES else set()
+        for r in c.execute(
+            """SELECT r.*, u.full_name AS student_name FROM sh_exam_results r JOIN sh_users u ON u.id=r.student_id AND u.school_id=r.school_id
+               WHERE r.exam_id=? AND r.school_id=? ORDER BY u.full_name""", (eid, user["school_id"]),
+        ):
+            if user["role"] == "student" and r["student_id"] != user["id"]: continue
+            if user["role"] in PARENT_ROLES and r["student_id"] not in linked: continue
+            if user["role"] in {"student", *PARENT_ROLES} and not r["approved"]: continue
+            d = dict(r); results.append(d)
+        return {"exam": dict(exam), "class_name": _class_name(c, exam["class_id"]), "grading_scheme": scheme, "results": results}
+
+
+@router.put("/exams/{eid}")
+def update_exam(eid: int, payload: dict = Body(...), user=Depends(school_user)):
+    with core.db() as c:
+        exam = _exam_row(c, user, eid)
+        if not _can_manage_class(c, user, exam["class_id"]): raise HTTPException(403, "You cannot edit this exam")
+        if exam["status"] != "draft": raise HTTPException(400, "Only draft exams can be edited")
+        title = str(payload.get("title") or exam["title"])[:160]
+        max_marks = float(payload.get("max_marks", exam["max_marks"]))
+        if not (0 < max_marks <= 100000) or max_marks != max_marks: raise HTTPException(400, "Invalid maximum marks")
+        c.execute("UPDATE sh_exams SET title=?,subject=?,exam_date=?,start_time=?,end_time=?,room=?,max_marks=? WHERE id=?",
+                  (title, str(payload.get("subject") or exam["subject"])[:100], str(payload.get("exam_date") or exam["exam_date"]),
+                   str(payload.get("start_time", exam["start_time"]))[:5], str(payload.get("end_time", exam["end_time"]))[:5],
+                   str(payload.get("room", exam["room"]))[:120], max_marks, eid))
+        _audit(c, user, "Updated exam", title)
+    return {"ok": True}
+
+
+@router.post("/exams/{eid}/publish")
+def publish_exam(eid: int, user=Depends(school_user)):
+    with core.db() as c:
+        exam = _exam_row(c, user, eid)
+        if not _can_manage_grading(c, user, exam["class_id"]): raise HTTPException(403, "You cannot publish this exam")
+        if exam["status"] == "draft":
+            c.execute("UPDATE sh_exams SET status='published',published_at=? WHERE id=?", (core.now_iso(), eid))
+            _audit(c, user, "Published exam", exam["title"])
+    return {"ok": True}
+
+
+@router.put("/exams/{eid}/results/{uid}")
+def save_exam_result(eid: int, uid: int, payload: dict = Body(...), user=Depends(school_user)):
+    with core.db() as c:
+        exam = _exam_row(c, user, eid)
+        if not _can_manage_grading(c, user, exam["class_id"]): raise HTTPException(403, "You cannot enter marks for this exam")
+        student = _user_row(c, user["school_id"], uid)
+        if student["role"] != "student" or not _enrolled(c, user["school_id"], exam["class_id"], uid):
+            raise HTTPException(400, "Choose a student enrolled in this exam's class")
+        try: marks = float(payload.get("marks"))
+        except (TypeError, ValueError): raise HTTPException(400, "Marks must be numeric")
+        if not (0 <= marks <= float(exam["max_marks"])) or marks != marks or marks in {float("inf"), float("-inf")}:
+            raise HTTPException(400, "Marks are outside the exam range")
+        old = c.execute("SELECT * FROM sh_exam_results WHERE exam_id=? AND student_id=? AND school_id=?", (eid, uid, user["school_id"])).fetchone()
+        reason = str(payload.get("reason") or "").strip()
+        if old and old["approved"] and not reason:
+            raise HTTPException(400, "A reason is required when editing an approved mark")
+        scheme = _grading_scheme(c, user["school_id"], exam["grading_scheme_id"])
+        grade = _grade_for_marks(marks, exam["max_marks"], scheme)
+        c.execute(
+            """INSERT INTO sh_mark_edit_history(school_id,result_type,result_id,old_marks,new_marks,old_grade,new_grade,reason,edited_by,created_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            (user["school_id"], "exam", old["id"] if old else 0, old["marks"] if old else None, marks, old["grade"] if old else "", grade, reason or "Marks entered", user["id"], core.now_iso()),
+        )
+        c.execute(
+            """INSERT INTO sh_exam_results(school_id,exam_id,student_id,marks,grade,feedback,approved,approved_by,approved_at,updated_at)
+               VALUES(?,?,?,?,?,?,0,NULL,NULL,?) ON CONFLICT(exam_id,student_id) DO UPDATE SET
+               marks=excluded.marks,grade=excluded.grade,feedback=excluded.feedback,approved=0,approved_by=NULL,approved_at=NULL,updated_at=excluded.updated_at""",
+            (user["school_id"], eid, uid, marks, grade, str(payload.get("feedback") or "")[:5000], core.now_iso()),
+        )
+        _audit(c, user, "Saved exam marks", f"exam #{eid}, student #{uid}: {marks:g}")
+    return {"ok": True, "grade": grade, "approved": False}
+
+
+@router.post("/exams/{eid}/results/{uid}/approve")
+def approve_exam_result(eid: int, uid: int, user=Depends(school_user)):
+    with core.db() as c:
+        exam = _exam_row(c, user, eid)
+        if not _can_approve_marks(c, user, exam["class_id"]): raise HTTPException(403, "You cannot approve these marks")
+        result = c.execute("SELECT * FROM sh_exam_results WHERE exam_id=? AND student_id=? AND school_id=?", (eid, uid, user["school_id"])).fetchone()
+        if not result or result["marks"] is None: raise HTTPException(404, "Marks have not been entered")
+        c.execute("UPDATE sh_exam_results SET approved=1,approved_by=?,approved_at=? WHERE id=?", (user["id"], core.now_iso(), result["id"]))
+        parent_ids = [r[0] for r in c.execute("SELECT parent_id FROM sh_parent_links WHERE school_id=? AND active=1 AND student_id=?", (user["school_id"], uid))]
+        _notify(c, user["school_id"], [uid, *parent_ids], "Exam marks approved", f"{exam['title']}: {result['marks']:g} / {exam['max_marks']:g} ({result['grade']})", "/student")
+        _audit(c, user, "Approved exam marks", f"exam #{eid}, student #{uid}")
+    return {"ok": True}
+
+
+@router.get("/students/{uid}/academic-history")
+def academic_history(uid: int, user=Depends(school_user)):
+    with core.db() as c:
+        student = _user_row(c, user["school_id"], uid)
+        if student["role"] != "student" or not _can_access_student_records(c, user, uid): raise HTTPException(403, "You cannot view this academic history")
+        staff_view = user["role"] not in {"student", *PARENT_ROLES}
+        results = []
+        for r in c.execute(
+            """SELECT r.*, e.title,e.subject,e.exam_date,e.max_marks,e.academic_year,e.term_id,c.name AS class_name
+               FROM sh_exam_results r JOIN sh_exams e ON e.id=r.exam_id AND e.school_id=r.school_id
+               LEFT JOIN sh_classes c ON c.id=e.class_id AND c.school_id=e.school_id
+               WHERE r.student_id=? AND r.school_id=? ORDER BY e.exam_date DESC""", (uid, user["school_id"]),
+        ):
+            if not staff_view and not r["approved"]: continue
+            results.append(dict(r))
+        cards = []
+        for r in c.execute("SELECT * FROM sh_report_cards WHERE student_id=? AND school_id=? ORDER BY academic_year DESC,version DESC", (uid, user["school_id"])):
+            if not staff_view and r["status"] != "published": continue
+            cards.append(dict(r))
+        return {"student": _public_user(student), "results": results, "report_cards": cards}
+
+
+@router.post("/students/{uid}/report-cards")
+def generate_report_card(uid: int, payload: dict = Body(default={}), user=Depends(school_user)):
+    if user["role"] in {"student", *PARENT_ROLES}: raise HTTPException(403, "You cannot generate a report card")
+    with core.db() as c:
+        student = _user_row(c, user["school_id"], uid)
+        if student["role"] != "student" or not _can_access_student_records(c, user, uid): raise HTTPException(403, "You cannot generate this report card")
+        if not _can_manage_grading(c, user):
+            raise HTTPException(403, "You cannot generate report cards")
+        term_id = int(payload.get("term_id") or 0)
+        if term_id:
+            term = c.execute("SELECT * FROM sh_terms WHERE id=? AND school_id=?", (term_id, user["school_id"])).fetchone()
+            if not term: raise HTTPException(404, "Term not found")
+            year = term["academic_year"]
+        else:
+            settings = c.execute("SELECT * FROM sh_school_settings WHERE school_id=?", (user["school_id"],)).fetchone()
+            year = str(payload.get("academic_year") or (settings["academic_year"] if settings else "") or "").strip()
+        if not year: raise HTTPException(400, "Choose an academic year or term")
+        sql = """SELECT r.*,e.title,e.subject,e.max_marks FROM sh_exam_results r JOIN sh_exams e ON e.id=r.exam_id AND e.school_id=r.school_id
+                 WHERE r.student_id=? AND r.school_id=? AND r.approved=1 AND e.academic_year=?"""
+        args = [uid, user["school_id"], year]
+        if term_id:
+            sql += " AND e.term_id=?"; args.append(term_id)
+        sql += " ORDER BY e.exam_date,e.id"
+        results = c.execute(sql, args).fetchall()
+        if not results: raise HTTPException(400, "No approved exam results are available for this report card")
+        if not _can_manage_report_results(c, user, results):
+            raise HTTPException(403, "You cannot generate a card containing exams outside your grading authority")
+        version = c.execute("SELECT COALESCE(MAX(version),0)+1 FROM sh_report_cards WHERE school_id=? AND student_id=? AND term_id=? AND academic_year=?",
+                            (user["school_id"], uid, term_id, year)).fetchone()[0]
+        cid = c.execute(
+            """INSERT INTO sh_report_cards(school_id,student_id,term_id,academic_year,version,status,generated_by,generated_at)
+               VALUES(?,?,?,?,?,'draft',?,?)""", (user["school_id"], uid, term_id, year, version, user["id"], core.now_iso()),
+        ).lastrowid
+        for r in results:
+            c.execute(
+                """INSERT INTO sh_report_card_entries(report_card_id,exam_id,subject,marks,max_marks,grade,feedback,approved)
+                   VALUES(?,?,?,?,?,?,?,1)""", (cid, r["exam_id"], r["subject"], r["marks"], r["max_marks"], r["grade"], r["feedback"]),
+            )
+        _audit(c, user, "Generated report card", f"student #{uid}, {year}, version {version}")
+    return {"ok": True, "id": cid, "version": version}
+
+
+@router.get("/report-cards")
+def list_report_cards(user=Depends(school_user)):
+    with core.db() as c:
+        cards = []
+        for r in c.execute("SELECT * FROM sh_report_cards WHERE school_id=? ORDER BY generated_at DESC,id DESC", (user["school_id"],)):
+            if not _can_access_student_records(c, user, r["student_id"]): continue
+            if user["role"] in {"student", *PARENT_ROLES} and r["status"] != "published": continue
+            d = dict(r); d["student_name"] = c.execute("SELECT full_name FROM sh_users WHERE id=? AND school_id=?", (r["student_id"], user["school_id"])).fetchone()[0]
+            cards.append(d)
+        return cards
+
+
+@router.get("/report-cards/{cid}")
+def report_card_details(cid: int, user=Depends(school_user)):
+    with core.db() as c:
+        card = c.execute("SELECT * FROM sh_report_cards WHERE id=? AND school_id=?", (cid, user["school_id"])).fetchone()
+        if not card or not _can_access_student_records(c, user, card["student_id"]): raise HTTPException(404, "Report card not found")
+        if user["role"] in {"student", *PARENT_ROLES} and card["status"] != "published": raise HTTPException(403, "This report card is not published")
+        entries = [dict(r) for r in c.execute("SELECT * FROM sh_report_card_entries WHERE report_card_id=? ORDER BY id", (cid,))]
+        student = _user_row(c, user["school_id"], card["student_id"], active_only=False)
+        return {"card": dict(card), "student": _public_user(student), "entries": entries, "school": {"name": user["school_name"], "slug": user["school_slug"]}}
+
+
+@router.post("/report-cards/{cid}/publish")
+def publish_report_card(cid: int, user=Depends(school_user)):
+    with core.db() as c:
+        if not _can_manage_grading(c, user):
+            raise HTTPException(403, "You cannot publish report cards")
+        card = c.execute("SELECT * FROM sh_report_cards WHERE id=? AND school_id=?", (cid, user["school_id"])).fetchone()
+        if not card or not _can_access_student_records(c, user, card["student_id"]):
+            raise HTTPException(404, "Report card not found")
+        entries = c.execute("SELECT * FROM sh_report_card_entries WHERE report_card_id=?", (cid,)).fetchall()
+        if not entries or any(not r["approved"] for r in entries):
+            raise HTTPException(400, "Generate a card from approved marks first")
+        if not _can_manage_report_results(c, user, entries):
+            raise HTTPException(403, "You cannot publish exams outside your grading authority")
+        # A published card is a snapshot.  Repeating the publish request is an
+        # idempotent read, never a way to alter its entries or publication time.
+        if card["status"] == "published":
+            return {"ok": True}
+        c.execute("UPDATE sh_report_cards SET status='published',published_at=? WHERE id=?", (core.now_iso(), cid))
+        parents = [r[0] for r in c.execute("SELECT parent_id FROM sh_parent_links WHERE school_id=? AND active=1 AND student_id=?", (user["school_id"], card["student_id"]))]
+        _notify(c, user["school_id"], [card["student_id"], *parents], "Report card published", f"{card['academic_year']} · version {card['version']}", "/student")
+        _audit(c, user, "Published report card", f"card #{cid}")
+    return {"ok": True}
 
 
 # --------------------------------------------------------------------- announcements and assemblies
@@ -1415,8 +3688,8 @@ def assembly_attendance(aid: int, uid: int, payload: dict = Body(...), user=Depe
 # --------------------------------------------------------------------- groups and requests
 @router.post("/groups")
 def create_group(payload: dict = Body(...), user=Depends(school_user)):
-    if user["role"] == "student":
-        raise HTTPException(403, "Teacher groups are for staff")
+    if user["role"] == "student" or user["role"] in PARENT_ROLES:
+        raise HTTPException(403, "Teacher groups are for staff only")
     name = str(payload.get("name") or "").strip()
     if not name:
         raise HTTPException(400, "Group name is required")
@@ -1428,7 +3701,7 @@ def create_group(payload: dict = Body(...), user=Depends(school_user)):
         member_ids = {user["id"], *[int(x) for x in (payload.get("member_ids") or [])]}
         for uid in member_ids:
             member = _user_row(c, user["school_id"], uid)
-            if member["role"] == "student":
+            if member["role"] == "student" or member["role"] in PARENT_ROLES:
                 raise HTTPException(400, "Teacher group chats are for staff only")
             c.execute("INSERT OR IGNORE INTO sh_group_members(group_id,user_id) VALUES(?,?)", (gid, uid))
         _audit(c, user, "Created teacher group", name)
@@ -1443,7 +3716,7 @@ def add_group_members(gid: int, payload: dict = Body(...), user=Depends(school_u
             raise HTTPException(403, "You cannot manage this group")
         for uid in payload.get("member_ids") or []:
             member = _user_row(c, user["school_id"], int(uid))
-            if member["role"] == "student":
+            if member["role"] == "student" or member["role"] in PARENT_ROLES:
                 raise HTTPException(400, "Teacher group chats are for staff only")
             c.execute("INSERT OR IGNORE INTO sh_group_members(group_id,user_id) VALUES(?,?)", (gid, member["id"]))
     return {"ok": True}
@@ -1462,6 +3735,8 @@ def group_messages(gid: int, user=Depends(school_user)):
 
 @router.post("/groups/{gid}/messages")
 def send_group_message(gid: int, payload: dict = Body(...), user=Depends(school_user)):
+    if user["role"] in PARENT_ROLES:
+        raise HTTPException(403, "Parent accounts cannot use teacher group chats")
     body = str(payload.get("body") or payload.get("content") or "").strip()
     if not body or len(body) > 2000:
         raise HTTPException(400, "Message must be between 1 and 2000 characters")
@@ -1475,6 +3750,8 @@ def send_group_message(gid: int, payload: dict = Body(...), user=Depends(school_
 
 @router.post("/requests")
 def create_request(payload: dict = Body(...), user=Depends(school_user)):
+    if user["role"] in PARENT_ROLES:
+        raise HTTPException(403, "Parent accounts cannot use staff meeting-request tools")
     recipient_id = int(payload.get("recipient_id") or 0)
     if recipient_id == user["id"]:
         raise HTTPException(400, "Choose another person")
@@ -1538,18 +3815,22 @@ def meeting_details(rid: int, user=Depends(school_user)):
         r = c.execute("SELECT * FROM sh_requests WHERE id=? AND school_id=?", (rid, user["school_id"])).fetchone()
         if not r or user["id"] not in {r["sender_id"], r["recipient_id"]}:
             raise HTTPException(404, "Meeting not found")
-        if not r["meeting_token"]:
+        if not r["meeting_token"] or r["status"] != "accepted":
             raise HTTPException(404, "The meeting has not been accepted yet")
-        return _request_dict(c, r)
+        d = _request_dict(c, r)
+        d["ice_servers"] = _webrtc_ice_servers()
+        return d
 
 
 @router.get("/meeting/{token}")
 def meeting_by_token(token: str, user=Depends(school_user)):
     with core.db() as c:
         r = c.execute("SELECT * FROM sh_requests WHERE school_id=? AND meeting_token=?", (user["school_id"], token)).fetchone()
-        if not r or user["id"] not in {r["sender_id"], r["recipient_id"]}:
+        if not r or user["id"] not in {r["sender_id"], r["recipient_id"]} or r["status"] != "accepted":
             raise HTTPException(404, "Meeting not found")
-        return _request_dict(c, r)
+        d = _request_dict(c, r)
+        d["ice_servers"] = _webrtc_ice_servers()
+        return d
 
 
 # --------------------------------------------------------------------- online meeting signaling
@@ -1648,8 +3929,8 @@ def mark_attendance(payload: dict = Body(...), user=Depends(school_user)):
 
 @router.get("/audit")
 def audit_log(user=Depends(school_user)):
-    if not _can_manage_all(user):
-        raise HTTPException(403, "Only school administrators or the Head of Studies can view the audit log")
+    if not _has_permission(user, "manage_reports"):
+        raise HTTPException(403, "You do not have permission to view the audit log")
     with core.db() as c:
         return [dict(r) for r in c.execute(
             "SELECT * FROM sh_audit WHERE school_id=? ORDER BY id DESC LIMIT 200", (user["school_id"],),
@@ -1668,6 +3949,18 @@ def read_notifications(payload: dict = Body(default={}), user=Depends(school_use
 
 # The portal is a small vanilla JS application served by AuraScan.  All API calls are
 # same-origin, so the combined Node server proxies them without exposing internal URLs.
+@page_router.get("/school-hub-manifest.webmanifest")
+def school_hub_manifest():
+    return JSONResponse(json.loads((core.STATIC / "school-hub-manifest.webmanifest").read_text(encoding="utf-8")),
+                        media_type="application/manifest+json", headers={"Cache-Control": "no-cache"})
+
+
+@page_router.get("/school-hub-sw.js")
+def school_hub_service_worker():
+    return FileResponse(core.STATIC / "school-hub-sw.js", media_type="text/javascript",
+                        headers={"Service-Worker-Allowed": "/school-hub/", "Cache-Control": "no-cache"})
+
+
 @page_router.get("/school-hub")
 @page_router.get("/school-hub/")
 @page_router.get("/school")

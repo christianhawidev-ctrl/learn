@@ -1,6 +1,6 @@
 import { Suspense, lazy } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
-import { AuthProvider } from './contexts/AuthContext';
+import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { ThemeProvider } from './contexts/ThemeContext';
 import ProtectedRoute from './components/ProtectedRoute';
 import Layout from './components/Layout';
@@ -8,6 +8,7 @@ import ErrorBoundary from './components/ErrorBoundary';
 import ScrollToTop from './components/ScrollToTop';
 import PageFade from './components/PageFade';
 import Toaster from './components/Toaster';
+import Connectivity from './components/Connectivity';
 import { GraduationCap } from 'lucide-react';
 
 // Code-split every route so the first load only ships what the landing
@@ -23,6 +24,18 @@ const FaceCheck = lazy(() => import('./pages/FaceCheck'));
 const Profile = lazy(() => import('./pages/Profile'));
 const Schedule = lazy(() => import('./pages/Schedule'));
 const Achievements = lazy(() => import('./pages/Achievements'));
+const BrainLab = lazy(() => import('./pages/BrainLab'));
+const AIAssistant = lazy(() => import('./pages/AIAssistant'));
+
+function LearningProtectedRoute({ children }: { children: React.ReactNode }) {
+  const { user, loading } = useAuth();
+  if (loading) return <RouteLoader />;
+  // School Hub sessions use the same origin but not Supabase. Allow only the
+  // new learning routes for that existing authenticated session; older
+  // LearnLive pages retain their original protected-route behavior.
+  if (!user && !localStorage.getItem('school_hub_token')) return <Navigate to="/login" replace />;
+  return children;
+}
 
 function RouteLoader() {
   return (
@@ -41,6 +54,7 @@ export default function App() {
       <ThemeProvider>
       <AuthProvider>
         <BrowserRouter basename={import.meta.env.VITE_ROUTER_BASENAME || '/'}>
+          <Connectivity />
           <ScrollToTop />
           <Toaster />
           <Suspense fallback={<RouteLoader />}>
@@ -51,6 +65,10 @@ export default function App() {
                 <Route path="/signup" element={<Auth />} />
                 <Route path="/room/:sessionId" element={<ProtectedRoute><Room /></ProtectedRoute>} />
                 <Route path="/face-check" element={<ProtectedRoute><FaceCheck /></ProtectedRoute>} />
+                <Route element={<LearningProtectedRoute><Layout /></LearningProtectedRoute>}>
+                  <Route path="/brain-lab" element={<BrainLab />} />
+                  <Route path="/ai-assistant" element={<AIAssistant />} />
+                </Route>
                 <Route element={<ProtectedRoute><Layout /></ProtectedRoute>}>
                   <Route path="/dashboard" element={<Dashboard />} />
                   <Route path="/classes" element={<Classes />} />

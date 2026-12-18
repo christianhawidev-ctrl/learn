@@ -8,7 +8,9 @@ self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(VERSION).then((c) => c.addAll(SHELL).catch(() => {})).then(() => self.skipWaiting()));
 });
 self.addEventListener("activate", (e) => {
-  e.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== VERSION).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
+  // Only remove AuraScan's own cache versions.  School Hub and LearnLive have
+  // independent scoped workers and must keep their offline shells.
+  e.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((k) => k.startsWith("aurascan-") && k !== VERSION).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
 });
 
 const OFFLINE = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AuraScan · offline</title>
@@ -22,6 +24,14 @@ self.addEventListener("fetch", (e) => {
   if (req.method !== "GET") return;
   const url = new URL(req.url);
   if (url.origin !== location.origin) return;
+  // The combined server hosts three apps on one origin.  The root AuraScan
+  // worker must never cache another app's HTML under AuraScan's "/" key.
+  const otherAppPrefixes = [
+    "/learnlive", "/school-hub", "/school", "/teacher", "/student", "/principal",
+    "/deputy-welfare", "/deputy-academics-discipline", "/head-of-studies",
+    "/head-of-subject", "/head-of-department", "/class-teacher", "/subject-teacher",
+  ];
+  if (otherAppPrefixes.some((prefix) => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return;
   if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/oauth/") || url.pathname.startsWith("/.well-known/")) return; // always live
   const isShell = req.mode === "navigate" || url.pathname.startsWith("/static/") || url.pathname === "/manifest.webmanifest";
   if (!isShell) return;

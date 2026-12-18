@@ -153,7 +153,7 @@ async function serveLearnLive(req, res, url) {
   return true;
 }
 
-function proxyToAuraScan(req, res) {
+function proxyToAuraScan(req, res, upstreamPath) {
   const transport = AURA_TARGET.protocol === 'https:' ? https : http;
   const headers = { ...req.headers, host: AURA_TARGET.host };
   const upstream = transport.request({
@@ -161,7 +161,7 @@ function proxyToAuraScan(req, res) {
     hostname: AURA_TARGET.hostname,
     port: AURA_TARGET.port || (AURA_TARGET.protocol === 'https:' ? 443 : 80),
     method: req.method,
-    path: req.url || '/',
+    path: upstreamPath || req.url || '/',
     headers,
   }, (upstreamRes) => {
     res.writeHead(upstreamRes.statusCode || 502, upstreamRes.headers);
@@ -209,6 +209,13 @@ const server = http.createServer(async (req, res) => {
   try {
     if (url.pathname === '/healthz') {
       return json(res, 200, { ok: true, app: 'LearnLive + AuraScan', learnlive: `${LEARNLIVE_PREFIX}/`, aurascan: '/' });
+    }
+    if (url.pathname.startsWith(`${LEARNLIVE_PREFIX}/api/learn-live/`)) {
+      // Brain Lab and private AI are implemented by the AuraScan FastAPI
+      // service. Keep them same-origin; never send school documents to a
+      // hosted AI or Supabase document-processing endpoint.
+      const upstreamPath = `${url.pathname.slice(LEARNLIVE_PREFIX.length)}${url.search}`;
+      return proxyToAuraScan(req, res, upstreamPath);
     }
     if (url.pathname.startsWith(`${LEARNLIVE_PREFIX}/api/`)) {
       return await handleLearnLiveApi(req, res, url);
