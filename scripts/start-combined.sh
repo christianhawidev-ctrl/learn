@@ -42,6 +42,15 @@ export AURASCAN_DATA="${AURASCAN_DATA:-$ROOT/aurascan/data}"
 export AURASCAN_NO_BROWSER=1
 export AURASCAN_BEHIND_PROXY=1
 export AURASCAN_INTERNAL_URL="${AURASCAN_INTERNAL_URL:-http://127.0.0.1:${AURASCAN_PORT}}"
+# Python starts before server.mjs loads .env. Pass only the optional school storage
+# root across; never print or forward other values from the local environment file.
+if [ -z "${SCHOOL_HUB_AURASCAN_ROOT:-}" ] && [ -f "$ROOT/.env" ]; then
+  SCHOOL_HUB_AURASCAN_ROOT="$(
+    cd "$ROOT" && node --input-type=module -e \
+      "import {loadEnvFile} from './env.mjs'; loadEnvFile('.env'); process.stdout.write(process.env.SCHOOL_HUB_AURASCAN_ROOT || '')"
+  )"
+  export SCHOOL_HUB_AURASCAN_ROOT
+fi
 # AURASCAN_URL and AURASCAN_BROWSER_URL may be supplied in the shell or .env.
 # With neither set, the integration uses same-origin browser scans.
 mkdir -p "$AURASCAN_DATA"

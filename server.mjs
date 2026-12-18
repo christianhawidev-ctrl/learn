@@ -175,6 +175,35 @@ function proxyToAuraScan(req, res) {
   req.pipe(upstream);
 }
 
+function proxySchoolWebSocket(req, socket, head) {
+  const target = new URL(AURA_TARGET);
+  const transport = target.protocol === 'https:' ? https : http;
+  const upstream = transport.request({
+    protocol: target.protocol,
+    hostname: target.hostname,
+    port: target.port || (target.protocol === 'https:' ? 443 : 80),
+    method: 'GET',
+    path: req.url || '/',
+    headers: { ...req.headers, host: target.host },
+  });
+  upstream.on('upgrade', (upstreamRes, upstreamSocket, upstreamHead) => {
+    const lines = Object.entries(upstreamRes.headers).map(([key, value]) => `${key}: ${value}`).join('\r\n');
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\n${lines}\r\n\r\n`);
+    if (upstreamHead.length) socket.write(upstreamHead);
+    if (head.length) upstreamSocket.write(head);
+    upstreamSocket.pipe(socket);
+    socket.pipe(upstreamSocket);
+  });
+  upstream.on('response', (upstreamRes) => {
+    // A failed WebSocket handshake is returned to the browser as a normal response.
+    const lines = Object.entries(upstreamRes.headers).map(([key, value]) => `${key}: ${value}`).join('\r\n');
+    socket.write(`HTTP/1.1 ${upstreamRes.statusCode || 502} ${upstreamRes.statusMessage || ''}\r\n${lines}\r\n\r\n`);
+    upstreamRes.pipe(socket);
+  });
+  upstream.on('error', () => socket.destroy());
+  upstream.end();
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || '/', 'http://combined.local');
   try {
@@ -189,6 +218,12 @@ const server = http.createServer(async (req, res) => {
   } catch (error) {
     if (!res.writableEnded) json(res, 500, { error: error.message || 'Combined server error' });
   }
+});
+
+server.on('upgrade', (req, socket, head) => {
+  const url = new URL(req.url || '/', 'http://combined.local');
+  if (url.pathname.startsWith('/api/school-hub/ws/')) return proxySchoolWebSocket(req, socket, head);
+  socket.destroy();
 });
 
 server.listen(PORT, HOST, () => {
