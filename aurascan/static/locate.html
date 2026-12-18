@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#7c3aed">
+<title>Capture exact location · AuraScan</title>
+<style>
+  :root{--bg:#f6f5fb;--panel:#fff;--text:#14122b;--muted:#6b6880;--line:#e6e3f1;--ok:#10b981;--warn:#f59e0b;--bad:#ef4444;--brand:linear-gradient(135deg,#7c3aed,#06b6d4)}
+  @media (prefers-color-scheme:dark){:root{--bg:#0d0c1d;--panel:#16152b;--text:#efeefe;--muted:#a3a0bd;--line:#2a2847}}
+  *{box-sizing:border-box} body{margin:0;font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);padding:18px 14px 40px}
+  .card{max-width:520px;margin:0 auto 14px;background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:18px;box-shadow:0 10px 30px rgba(20,18,43,.06)}
+  h1{font-size:20px;margin:0 0 4px} .muted{color:var(--muted);font-size:13px}
+  .logo{display:flex;align-items:center;gap:10px;margin:0 auto 14px;max-width:520px;font-weight:800}
+  .logo i{width:34px;height:34px;border-radius:10px;background:var(--brand);display:grid;place-items:center;color:#fff;font-style:normal}
+  button{font:inherit;border:0;border-radius:12px;padding:13px 16px;font-weight:700;cursor:pointer;width:100%}
+  .primary{background:var(--brand);color:#fff} .ghost{background:transparent;border:1px solid var(--line);color:var(--text)}
+  button:disabled{opacity:.5;cursor:default}
+  .big{font-size:34px;font-weight:800;font-variant-numeric:tabular-nums;margin:6px 0 0}
+  .q{display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:700;color:#fff}
+  .row{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px} .row .full{grid-column:1/-1}
+  label{font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:4px}
+  input{height:42px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--text);padding:0 10px;font:inherit}
+  .bar{height:8px;border-radius:5px;background:var(--line);overflow:hidden;margin-top:8px} .bar i{display:block;height:100%;width:0;background:var(--brand);transition:width .4s}
+  .note{padding:12px;border-radius:12px;background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.4);font-size:13.5px;margin-top:10px}
+  .okbox{padding:12px;border-radius:12px;background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.45);font-size:14px;margin-top:10px}
+  .sw{display:flex;align-items:center;gap:10px;margin-top:12px;font-size:14px} .sw input{width:22px;height:22px}
+  .hidden{display:none} a{color:#7c3aed}
+  .mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px}
+  .awbtn{flex:1 1 140px;width:auto;text-align:center;text-decoration:none;font-size:13.5px;padding:10px;border-radius:12px;border:1px solid rgba(127,127,127,.35);color:inherit;font-weight:600;background:transparent}
+</style>
+</head>
+<body>
+<div class="logo"><i>◎</i><span id="org">AuraScan</span></div>
+
+<div class="card" id="c-load"><div class="muted">Loading…</div></div>
+
+<div class="card hidden" id="c-err"><h1>Link not working</h1><p class="muted" id="err"></p></div>
+
+<div class="card hidden" id="c-main">
+  <div class="muted">Capture the exact location of</div>
+  <h1 id="name">…</h1>
+  <div class="muted" id="what"></div>
+  <div class="muted" id="cur" style="margin-top:6px"></div>
+
+  <div id="insecure" class="note hidden">This phone only shares its location on the secure (https) address.
+    Open <b class="mono" id="httpsurl"></b> instead, or ask the admin to start AuraScan with <span class="mono">--https</span>.</div>
+
+  <div style="margin-top:14px"><button class="primary" id="go">📍 Find my exact location</button></div>
+  <div id="live" class="hidden" style="margin-top:14px">
+    <div class="muted">Accuracy now <span class="q" id="qual">…</span></div>
+    <div class="big" id="acc">±– m</div>
+    <div class="bar"><i id="accbar"></i></div>
+    <div class="mono muted" id="coords" style="margin-top:6px"></div>
+    <div class="muted" style="margin-top:6px" id="tip">Stand exactly at the spot (under the camera, at the gate, by the door). Outdoors or near a window is best. Wait a few seconds for the number to drop.</div>
+  </div>
+
+  <div class="row">
+    <label>Building / block<input id="b" maxlength="80" placeholder="e.g. Admin Block"></label>
+    <label>Floor<input id="f" maxlength="40" placeholder="e.g. Ground"></label>
+    <label class="full">Room / spot<input id="r" maxlength="80" placeholder="e.g. Above the main door"></label>
+  </div>
+  <div style="margin-top:12px"><button class="primary" id="save" disabled>✅ Save this exact place</button></div>
+  <div id="done" class="okbox hidden"></div>
+
+  <label class="sw"><input type="checkbox" id="keep"> <span><b>Moving device</b>: keep sending this phone's position (e.g. a tablet on the school bus). Leave this page open.</span></label>
+  <div id="keepinfo" class="muted hidden" style="margin-top:6px"></div>
+</div>
+
+<div class="card muted" style="font-size:12.5px">Only this device's position is sent to your organisation's own AuraScan computer. Nobody's personal phone is tracked.</div>
+
+<script src="/static/where.js"></script>
+<script>
+(() => {
+  const $ = (s) => document.querySelector(s);
+  const t = new URLSearchParams(location.search).get("t") || "";
+  let info = null, best = null, last = null, watch = null, sent = 0, lastSent = null, wake = null, maxAcc = 30;
+  const show = (id) => ["#c-load", "#c-err", "#c-main"].forEach((x) => $(x).classList.toggle("hidden", x !== id));
+  async function api(path, body) {
+    const r = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.detail || ("Error " + r.status));
+    return j;
+  }
+  const dist = (a, b) => { const R = 6371000, p1 = a[0] * Math.PI / 180, p2 = b[0] * Math.PI / 180, dp = p2 - p1, dl = (b[1] - a[1]) * Math.PI / 180;
+    const h = Math.sin(dp / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) ** 2; return 2 * R * Math.asin(Math.sqrt(h)); };
+  function quality(acc) {
+    if (acc <= 10) return ["Excellent", "var(--ok)", 100];
+    if (acc <= maxAcc) return ["Good", "var(--ok)", 75];
+    if (acc <= 60) return ["Fair: wait a little", "var(--warn)", 45];
+    return ["Poor: move near a window or outside", "var(--bad)", 15];
+  }
+  function paint(p) {
+    const a = p.coords.accuracy;
+    const [q, col, w] = quality(a);
+    $("#live").classList.remove("hidden");
+    $("#acc").textContent = "±" + Math.round(a) + " m";
+    $("#qual").textContent = q; $("#qual").style.background = col;
+    $("#accbar").style.width = w + "%";
+    $("#coords").textContent = (best ? "Best so far: " + best.lat.toFixed(6) + ", " + best.lon.toFixed(6) + " (±" + Math.round(best.acc) + " m)" : "");
+    $("#save").disabled = !best;
+  }
+  async function send(fix, save) {
+    const body = { t, lat: fix.lat, lon: fix.lon, acc: fix.acc, alt: fix.alt, speed: fix.speed, heading: fix.heading, save: !!save };
+    if (save) { body.building = $("#b").value; body.floor = $("#f").value; body.room = $("#r").value; }
+    return api("/api/geo/link/fix", body);
+  }
+  function onPos(p) {
+    const fix = { lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy, alt: p.coords.altitude, speed: p.coords.speed, heading: p.coords.heading, at: Date.now() };
+    last = fix;
+    if (!best || fix.acc <= best.acc || Date.now() - best.at > 120000) best = fix;
+    paint(p);
+    if ($("#keep").checked) {
+      const moved = lastSent ? dist([lastSent.lat, lastSent.lon], [fix.lat, fix.lon]) : 1e9;
+      if (!lastSent || Date.now() - lastSent.at > 60000 || moved > 15) {
+        lastSent = fix;
+        send(fix, false).then(() => { sent++; $("#keepinfo").textContent = `Sending: ${sent} position${sent > 1 ? "s" : ""} sent · last at ${new Date().toLocaleTimeString()} (±${Math.round(fix.acc)} m)`; })
+          .catch((e) => { $("#keepinfo").textContent = "Could not send: " + e.message; });
+      }
+    }
+  }
+  function onErr(e) {
+    const m = e.code === 1 ? "Location permission was refused. Allow location for this page in the browser settings, then tap again."
+      : e.code === 3 ? "Still searching for GPS… keep the page open, near a window." : "This phone could not get its location.";
+    $("#tip").textContent = m; $("#live").classList.remove("hidden");
+  }
+  function start() {
+    if (!navigator.geolocation) { onErr({ code: 0 }); return; }
+    if (watch != null) return;
+    $("#go").textContent = "📡 Getting the exact location…"; $("#go").disabled = true;
+    watch = navigator.geolocation.watchPosition(onPos, onErr, { enableHighAccuracy: true, maximumAge: 0, timeout: 30000 });
+  }
+  $("#go").onclick = start;
+  $("#save").onclick = async () => {
+    if (!best) return;
+    $("#save").disabled = true;
+    try {
+      await send(best, true);
+      $("#done").classList.remove("hidden");
+      $("#done").innerHTML = `✅ Saved. <b>${esc(info.name)}</b> is now pinned at <span class="mono" style="user-select:all;-webkit-user-select:all">${best.lat.toFixed(6)}, ${best.lon.toFixed(6)}</span> (±${Math.round(best.acc)} m).<br>Every sighting here will carry this exact place. You can close this page.`
+        + (window.AuraWhere ? `<div class="awb" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">${AuraWhere.buttons(best.lat, best.lon, { cls: "awbtn" })}</div>` : "");
+    } catch (e) { alert(e.message); }
+    $("#save").disabled = false;
+  };
+  $("#keep").onchange = async () => {
+    const on = $("#keep").checked;
+    $("#keepinfo").classList.toggle("hidden", !on);
+    if (on) { start(); $("#keepinfo").textContent = "Waiting for the first position…"; try { if ("wakeLock" in navigator) wake = await navigator.wakeLock.request("screen"); } catch {} }
+    else { try { wake && wake.release(); } catch {} }
+  };
+  document.addEventListener("visibilitychange", async () => { if (!document.hidden && $("#keep").checked) { try { wake = await navigator.wakeLock.request("screen"); } catch {} } });
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+  (async () => {
+    if (!t) { $("#err").textContent = "This link is incomplete. Ask the admin for a new one."; show("#c-err"); return; }
+    try { info = await api("/api/geo/link?t=" + encodeURIComponent(t)); }
+    catch (e) { $("#err").textContent = e.message; show("#c-err"); return; }
+    maxAcc = info.max_acc || 30;
+    $("#org").textContent = info.org || "AuraScan";
+    $("#name").textContent = info.name; $("#what").textContent = info.what;
+    $("#cur").textContent = info.place.text ? "Now saved as: " + info.place.text + (info.place.lat != null ? ` (${info.place.lat.toFixed(5)}, ${info.place.lon.toFixed(5)})` : " · no map pin yet") : "No place saved yet.";
+    $("#b").value = info.place.building || ""; $("#f").value = info.place.floor || ""; $("#r").value = info.place.room || "";
+    $("#keep").checked = false;
+    if (info.moving) $("#keep").parentElement.querySelector("b").textContent = "Moving device (marked as moving)";
+    show("#c-main");
+    if (!window.isSecureContext) {
+      $("#insecure").classList.remove("hidden");
+      $("#httpsurl").textContent = `https://${location.hostname}:8443/locate?t=${t}`;
+    }
+  })();
+})();
+</script>
+</body>
+</html>

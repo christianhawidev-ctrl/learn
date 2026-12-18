@@ -1,0 +1,23 @@
+# Node / Vite
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Python / AuraScan runtime
+.venv/
+__pycache__/
+*.py[cod]
+aurascan/data/
+aurascan/.venv/
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+!.env.combined
+
+# Logs and editor files
+*.log
+.DS_Store
+.vscode/
+.idea/

@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Sign in to __APP__ · AuraScan</title>
+<link rel="icon" type="image/svg+xml" href="/static/logo.svg">
+<style>
+  :root{--bg:#f4f6fb;--card:#fff;--text:#0b1220;--muted:#667085;--line:#e5e8f0;--soft:#f4f6fb;--primary:#6366f1;--grad:linear-gradient(135deg,#8b5cf6,#6366f1 45%,#06b6d4);color-scheme:light}
+  @media (prefers-color-scheme:dark){:root{--bg:#070b16;--card:#0e1424;--text:#e8ebf7;--muted:#8a93ad;--line:#1d2742;--soft:#121a2e;--primary:#8f90ff;color-scheme:dark}}
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;font-family:Inter,"Segoe UI Variable","Segoe UI",system-ui,-apple-system,Roboto,sans-serif;color:var(--text);-webkit-font-smoothing:antialiased;
+       background:radial-gradient(900px 520px at 0% -10%,rgba(139,92,246,.22),transparent 60%),radial-gradient(800px 520px at 110% 110%,rgba(6,182,212,.18),transparent 60%),var(--bg);
+       display:flex;align-items:center;justify-content:center;padding:20px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:26px;box-shadow:0 30px 80px -20px rgba(16,24,40,.35);width:100%;max-width:430px;padding:34px 30px 28px;text-align:center;position:relative;overflow:hidden;animation:pop .35s cubic-bezier(.2,.8,.2,1)}
+  .card::before{content:"";position:absolute;inset:0 0 auto 0;height:4px;background:var(--grad)}
+  @keyframes pop{from{opacity:0;transform:translateY(14px) scale(.98)}}
+  .logo{width:70px;height:70px;border-radius:22px;margin:0 auto 16px;background:url("/static/logo.svg") center/cover;box-shadow:0 0 0 8px rgba(99,102,241,.08),0 14px 36px -8px rgba(99,102,241,.7);animation:breathe 3s ease-in-out infinite}
+  @keyframes breathe{50%{box-shadow:0 0 0 13px rgba(99,102,241,.1),0 14px 44px -6px rgba(6,182,212,.7)}}
+  h1{font-size:23px;margin:0 0 6px;letter-spacing:-.02em;font-weight:800}
+  .sub{color:var(--muted);font-size:14px;margin:0 0 22px;line-height:1.5}
+  .app{display:inline-flex;align-items:center;gap:8px;background:rgba(99,102,241,.12);color:var(--primary);padding:6px 13px;border-radius:999px;font-weight:700;font-size:13px;margin-bottom:16px}
+  button{font:inherit}
+  .btn{display:flex;width:100%;align-items:center;justify-content:center;gap:10px;padding:14px;border-radius:14px;border:1px solid var(--line);background:var(--card);font-weight:700;font-size:15px;cursor:pointer;color:var(--text);margin-top:10px;transition:filter .2s,transform .1s}
+  .btn:active{transform:translateY(1px)}
+  .btn.p{background:var(--grad);border-color:transparent;color:#fff;box-shadow:0 10px 24px -10px rgba(99,102,241,.9)}
+  .btn.p:hover{filter:brightness(1.08)}
+  .btn:disabled{opacity:.6;cursor:wait}
+  .link{background:none;border:none;color:var(--primary);font-weight:700;cursor:pointer;font-size:13px;padding:6px}
+  .muted{color:var(--muted);font-size:12px;margin-top:18px;line-height:1.6}
+  .alert{margin-top:14px;padding:11px 12px;border-radius:12px;font-size:13px;text-align:left}
+  .alert.err{background:rgba(229,72,77,.12);color:#e5484d}.alert.ok{background:rgba(18,161,80,.12);color:#12a150}
+  form.su{text-align:left;margin-top:6px}
+  form.su label{display:block;font-size:12px;font-weight:700;color:var(--muted);margin-top:12px}
+  form.su input{display:block;width:100%;margin-top:6px;padding:11px 12px;border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:12px;font:inherit;font-size:14px}
+  form.su input:focus{outline:none;border-color:var(--primary);box-shadow:0 0 0 4px rgba(99,102,241,.25)}
+  .hide{display:none}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="logo" role="img" aria-label="AuraScan"></div>
+  <div class="app">🔗 __APP__</div>
+  <h1 id="title">Sign in with AuraScan</h1>
+  <p class="sub" id="sub">__ORG__ uses a live face scan to confirm it's really you.</p>
+
+  <div id="main">
+    <button class="btn p" id="go">🙂 Continue</button>
+    <div id="msg"></div>
+    <div id="signup-link" class="hide" style="margin-top:12px"><span class="muted" style="margin:0">New here?</span> <button class="link" id="show-su">Create an account</button></div>
+    <button class="link" id="cancel" style="margin-top:8px">Cancel and go back</button>
+  </div>
+
+  <form class="su hide" id="su">
+    <label>Full name<input name="name" required autocomplete="name"></label>
+    <label>Email<input name="email" type="email" autocomplete="email"></label>
+    <label>Username<input name="username" autocomplete="username"></label>
+    <label id="pw-l">Password <span style="font-weight:400;opacity:.8">(8+ characters, letters and numbers)</span><input name="password" type="password" autocomplete="new-password"></label>
+    <div id="su-msg"></div>
+    <button class="btn p" type="submit">📷 Continue to face scan</button>
+    <button class="link" type="button" id="back" style="margin-top:8px;display:block;margin-left:auto;margin-right:auto">← Back to sign in</button>
+  </form>
+
+  <p class="muted">🔒 Your face is checked live and is never shared with __APP__. Only your profile details are sent after you sign in.</p>
+</div>
+
+<script src="/static/faceauth.js?v=__V__"></script>
+<script>
+(function () {
+  const P = __PARAMS__;
+  const $ = (s) => document.querySelector(s);
+  const esc = (s) => String(s || "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const fa = new FaceAuth({ apiUrl: location.origin, apiKey: P.client_id, appName: document.querySelector(".app").textContent.replace("🔗", "").trim() });
+  const msg = (html, kind = "err") => ($("#msg").innerHTML = html ? `<div class="alert ${kind}">${html}</div>` : "");
+  let busy = false;
+
+  async function finish(token) {
+    msg("Signing you in…", "ok");
+    const r = await fetch("/oauth/authorize/complete", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token, client_id: P.client_id, redirect_uri: P.redirect_uri, scope: P.scope, state: P.state,
+                             nonce: P.nonce, code_challenge: P.code_challenge, code_challenge_method: P.code_challenge_method, issuer: P.issuer, force_face: !!P.force_face, response_mode: P.response_mode || "" })
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.detail || "Could not complete sign-in");
+    $("#title").textContent = "Signed in ✓";
+    $("#sub").textContent = "Returning you to the application…";
+    if (d.form_post) {   // response_mode=form_post: POST the code to the application
+      const f = document.createElement("form");
+      f.method = "post"; f.action = d.form_post.action;
+      for (const [k, v] of Object.entries(d.form_post.fields)) {
+        if (!v) continue;
+        const i = document.createElement("input"); i.type = "hidden"; i.name = k; i.value = v; f.appendChild(i);
+      }
+      document.body.appendChild(f); f.submit();
+      return;
+    }
+    location.replace(d.redirect);
+  }
+
+  async function signIn() {
+    if (busy) return; busy = true; $("#go").disabled = true; msg("");
+    try {
+      const r = await fa.login(P.force_face ? { method: "face", identifier: P.login_hint || undefined, title: "Confirm it's you" } : { identifier: P.login_hint || undefined });
+      if (r && r.verified) await finish(r.token);
+    } catch (e) {
+      if (e.code !== "cancelled") msg(esc(e.message));
+    } finally { busy = false; $("#go").disabled = false; }
+  }
+
+  $("#go").onclick = signIn;
+  $("#cancel").onclick = () => {
+    location.replace("/oauth/cancel?" + new URLSearchParams({ client_id: P.client_id, redirect_uri: P.redirect_uri, state: P.state || "", response_mode: P.response_mode || "" }));
+  };
+
+  // Self-registration (only when the administrator allows it for this application)
+  if (P.allow_signup) {
+    $("#signup-link").classList.remove("hide");
+    fa.config().then((c) => { if (!c.password_required_at_signup) $("#pw-l").classList.add("hide"); }).catch(() => {});
+  }
+  const showSU = (on) => { $("#su").classList.toggle("hide", !on); $("#main").classList.toggle("hide", on);
+    $("#title").textContent = on ? "Create your account" : "Sign in with AuraScan"; };
+  $("#show-su").onclick = () => showSU(true);
+  $("#back").onclick = () => showSU(false);
+  $("#su").onsubmit = async (e) => {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.target));
+    Object.keys(f).forEach((k) => { if (!f[k]) delete f[k]; });
+    $("#su-msg").innerHTML = "";
+    try {
+      const r = await fa.signup(f);
+      await finish(r.token);
+    } catch (err) {
+      if (err.code !== "cancelled") $("#su-msg").innerHTML = `<div class="alert err">${esc(err.message)}</div>`;
+    }
+  };
+
+  if (P.force_face) { $("#title").textContent = "Confirm it's you"; $("#sub").textContent = "This action needs a quick live face scan."; }
+  // Start straight away. The camera prompt appears once.
+  setTimeout(signIn, 300);
+})();
+</script>
+</body>
+</html>
