@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <PackageId>FaceId.Client</PackageId>
+    <Description>AuraScan API client: verify face sign-ins, link faces to users, member lookup.</Description>
+  </PropertyGroup>
+</Project>

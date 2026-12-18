@@ -1,0 +1,40 @@
+{
+    "name": "faceid/laravel",
+    "description": "Sign in with AuraScan for Laravel: live face-scan login, single sign-on (OpenID Connect), face step-up for sensitive pages, and member lookup.",
+    "type": "library",
+    "license": "MIT",
+    "keywords": [
+        "laravel",
+        "face recognition",
+        "biometric",
+        "login",
+        "sso",
+        "openid connect",
+        "faceid"
+    ],
+    "require": {
+        "php": "^8.1",
+        "ext-openssl": "*",
+        "ext-json": "*",
+        "illuminate/support": "^10.0|^11.0|^12.0|^13.0",
+        "illuminate/http": "^10.0|^11.0|^12.0|^13.0",
+        "illuminate/routing": "^10.0|^11.0|^12.0|^13.0",
+        "illuminate/auth": "^10.0|^11.0|^12.0|^13.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "FaceId\\Laravel\\": "src/"
+        }
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "FaceId\\Laravel\\FaceIdServiceProvider"
+            ],
+            "aliases": {
+                "FaceId": "FaceId\\Laravel\\Facades\\FaceId"
+            }
+        }
+    },
+    "minimum-stability": "stable"
+}

@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Acme Portal · AuraScan integration demo</title>
+<link rel="icon" type="image/svg+xml" href="/static/logo.svg" />
+<style>
+  *{box-sizing:border-box} body{margin:0;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:radial-gradient(900px 520px at 0% -10%,rgba(139,92,246,.3),transparent 60%),radial-gradient(800px 520px at 110% 110%,rgba(6,182,212,.22),transparent 60%),#070b16;color:#0b1220;min-height:100vh;-webkit-font-smoothing:antialiased}
+  .top{display:flex;align-items:center;justify-content:space-between;padding:16px 28px;color:#e2e8f0}
+  .top b{font-size:18px;color:#fff} .top a{color:#a5b4fc;font-size:13px;text-decoration:none}
+  .hero{text-align:center;color:#cbd5e1;padding:6px 20px 18px} .hero h1{color:#fff;margin:0 0 6px;font-size:26px}
+  .modes{display:flex;justify-content:center;gap:8px;flex-wrap:wrap;padding:0 20px 22px}
+  .modes button{border:1px solid #1d2742;background:#0e1424;color:#cbd5e1;padding:10px 14px;border-radius:12px;cursor:pointer;font-weight:700;font-size:13px;text-align:left}
+  .modes button small{display:block;font-weight:500;color:#94a3b8;font-size:11px;margin-top:2px}
+  .modes button.on{background:linear-gradient(135deg,#8b5cf6,#6366f1 45%,#06b6d4);border-color:transparent;color:#fff}.modes button.on small{color:#c7d2fe}
+  .wrap{display:grid;grid-template-columns:minmax(0,460px) minmax(0,560px);gap:22px;justify-content:center;padding:0 20px 40px}
+  @media(max-width:1000px){.wrap{grid-template-columns:1fr}}
+  .card{background:#fff;border-radius:22px;padding:24px;box-shadow:0 20px 50px rgba(0,0,0,.3)}
+  .tabs{display:flex;background:#f1f5f9;border-radius:12px;padding:4px;margin-bottom:18px}
+  .tabs button{flex:1;border:none;background:none;padding:10px;border-radius:9px;font-weight:700;color:#64748b;cursor:pointer;font-size:13px}
+  .tabs button.on{background:#fff;color:#0f172a;box-shadow:0 1px 3px rgba(0,0,0,.1)}
+  label{display:block;font-size:12px;font-weight:700;color:#334155;margin:10px 0 5px}
+  input{width:100%;padding:11px 12px;border:1px solid #e2e8f0;border-radius:11px;font:inherit}
+  input:focus{outline:none;border-color:#6366f1;box-shadow:0 0 0 4px rgba(99,102,241,.22)}
+  .two{display:grid;grid-template-columns:1fr 1fr;gap:0 10px}
+  .btn{width:100%;border:none;background:linear-gradient(135deg,#8b5cf6,#6366f1 45%,#06b6d4);box-shadow:0 10px 24px -10px rgba(99,102,241,.9);color:#fff;padding:13px;border-radius:12px;font-weight:700;font-size:15px;cursor:pointer;margin-top:16px;display:flex;gap:8px;align-items:center;justify-content:center}
+  .btn:hover{filter:brightness(1.08)} .btn.alt{background:#fff;color:#0f172a;border:1px solid #e2e8f0} .btn.alt:hover{background:#f8fafc}
+  .or{text-align:center;color:#94a3b8;font-size:12px;margin:16px 0 0;display:flex;align-items:center;gap:10px}.or::before,.or::after{content:"";flex:1;height:1px;background:#e2e8f0}
+  .muted{color:#64748b;font-size:13px} .hidden{display:none!important}
+  .alert{padding:11px 13px;border-radius:12px;font-size:13px;margin-top:14px}.alert.ok{background:#f0fdf4;color:#166534}.alert.err{background:#fef2f2;color:#991b1b}.alert.info{background:#eef2ff;color:#3730a3}
+  .unlocked{text-align:center}.unlocked .ico{font-size:52px}
+  .kv{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;text-align:left;font-size:13px;margin-top:14px;background:#f8fafc;padding:14px;border-radius:12px}
+  .kv span{color:#64748b} .kv b{word-break:break-all}
+  pre{background:#0b1020;color:#e2e8f0;padding:14px;border-radius:14px;overflow:auto;font-size:12px;line-height:1.55;margin:8px 0 0;white-space:pre}
+  .res{display:flex;gap:12px;align-items:center;border:1px solid #e2e8f0;border-radius:14px;padding:12px;margin-top:10px;text-align:left}
+  .res img{width:62px;height:62px;border-radius:12px;object-fit:cover;background:#e2e8f0}
+  .pill{display:inline-block;padding:2px 8px;border-radius:99px;font-size:11px;font-weight:700}
+  .p-high{background:#dcfce7;color:#166534}.p-match{background:#e0e7ff;color:#3730a3}.p-possible{background:#fef3c7;color:#92400e}
+  h2{margin:0 0 4px;font-size:18px}
+  .side h3{margin:16px 0 0;font-size:14px}
+  .rule{display:flex;gap:10px;align-items:flex-start;font-size:13px;margin-top:10px;color:#334155}.rule i{font-style:normal;font-size:18px}
+</style>
+</head>
+<body>
+<div class="top"><b>🅰 Acme Portal</b><a href="/">AuraScan admin dashboard →</a></div>
+<div class="hero"><h1>Example: another system using AuraScan</h1><div>Choose the sign-in type this app needs. Each connected system's API key has its own setting.</div></div>
+<div class="modes" id="modes">
+  <button data-m="face_only">🙂 Face only<small>Systems that need face scan alone</small></button>
+  <button data-m="face_or_password" class="on">🙂 / 🔑 Face OR password<small>Scan face, or username + password</small></button>
+  <button data-m="face_and_password">🔑 + 🙂 Password AND face<small>2-step, high security</small></button>
+</div>
+
+<div class="wrap">
+  <div class="card">
+    <div class="tabs"><button data-t="signup" class="on">Create account</button><button data-t="login">Sign in</button><button data-t="search">Member lookup</button></div>
+
+    <!-- SIGN UP -->
+    <section id="t-signup">
+      <h2>Create your account</h2>
+      <div class="muted">Fill in your details, then <b>scan your face live</b>. Photos can't be uploaded.</div>
+      <form id="f-signup">
+        <label>Full name *</label><input name="name" required placeholder="Jane Wanjiru">
+        <div class="two"><div><label>Email *</label><input name="email" type="email" required placeholder="jane@example.com"></div>
+        <div><label>Phone</label><input name="phone" placeholder="0712 345 678"></div></div>
+        <div class="two"><div><label>Username</label><input name="username" placeholder="jane.w"></div>
+        <div><label>Member / Student / Staff no.</label><input name="person_code" placeholder="optional"></div></div>
+        <div id="pw-fields" class="two"><div><label>Password *</label><input name="password" type="password" autocomplete="new-password" placeholder="8+ letters & numbers"></div>
+        <div><label>Confirm password *</label><input name="password2" type="password" autocomplete="new-password"></div></div>
+        <button class="btn" type="submit">📷 Scan my face & create account</button>
+      </form>
+      <div id="signup-msg"></div>
+    </section>
+
+    <!-- SIGN IN -->
+    <section id="t-login" class="hidden">
+      <div id="login-box"></div>
+      <div id="unlocked" class="unlocked hidden">
+        <div class="ico">🔓</div><h2 id="u-title">Unlocked</h2><div class="muted" id="u-sub"></div>
+        <div class="kv" id="u-kv"></div>
+        <button class="btn alt" id="logout">Sign out</button>
+      </div>
+    </section>
+
+    <!-- SEARCH -->
+    <section id="t-search" class="hidden">
+      <h2>Look up a member's information</h2>
+      <div class="muted">This is the <b>only</b> place a picture is used. Take a snapshot or upload a photo to find that member's details. It needs a <b>secret key</b> (Admin → Developers) or an admin signed in to the dashboard in this browser.</div>
+      <label>Reason for lookup (saved in the audit log)</label><input id="reason" placeholder="e.g. Visitor at gate, verifying member">
+      <label>Secret key (sk_…)</label><input id="sk" placeholder="Leave empty if you're signed in to the admin dashboard">
+      <button class="btn" id="scan">🔎 Snapshot / upload picture</button>
+      <div id="search-out"></div>
+    </section>
+  </div>
+
+  <div class="card side">
+    <h2>Rules enforced by the server</h2>
+    <div class="rule"><i>📷</i><div><b>Sign-up = live face scan only.</b> The person looks straight, turns their head left and right, then looks straight again. Uploaded or printed photos are refused.</div></div>
+    <div class="rule"><i>🔐</i><div><b>Sign-in type is set per connected system:</b> face only, face <u>or</u> password, or password <u>and</u> face.</div></div>
+    <div class="rule"><i>🔎</i><div><b>Pictures are used only to look up a member's information</b>, with a secret key. Each lookup is logged with its reason.</div></div>
+    <h3>Integration code for the selected mode</h3>
+    <pre id="code"></pre>
+    <div class="muted" style="margin-top:12px">Full API reference: <a href="/docs" target="_blank">/docs</a> · Set each key's mode in Admin → Developers / API.</div>
+  </div>
+</div>
+
+<script src="/static/faceauth.js"></script>
+<script>
+  const $ = (s) => document.querySelector(s);
+  const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const O = location.origin;
+  let fa, cfg, mode = localStorage.getItem("demo_mode") || "face_or_password";
+
+  async function setMode(m) {
+    mode = m; localStorage.setItem("demo_mode", m);
+    document.querySelectorAll("#modes button").forEach((b) => b.classList.toggle("on", b.dataset.m === m));
+    const d = await fetch("/api/v1/demo-key?mode=" + m).then((r) => r.json());
+    fa = new FaceAuth({ apiUrl: "", apiKey: d.key, appName: "Acme Portal" });
+    cfg = await fa.config();
+    // Sign-up: password fields only when the mode uses passwords
+    $("#pw-fields").classList.toggle("hidden", !cfg.password_required_at_signup);
+    $("#pw-fields").querySelectorAll("input").forEach((i) => (i.required = cfg.password_required_at_signup));
+    renderLogin(); renderCode();
+    $("#unlocked").classList.add("hidden"); $("#login-box").classList.remove("hidden");
+  }
+  document.querySelectorAll("#modes button").forEach((b) => (b.onclick = () => setMode(b.dataset.m)));
+
+  document.querySelectorAll(".tabs button").forEach((b) => (b.onclick = () => {
+    document.querySelectorAll(".tabs button").forEach((x) => x.classList.toggle("on", x === b));
+    ["signup", "login", "search"].forEach((t) => $("#t-" + t).classList.toggle("hidden", t !== b.dataset.t));
+  }));
+  const msg = (el, text, kind) => ($(el).innerHTML = text ? `<div class="alert ${kind || "err"}">${text}</div>` : "");
+
+  // ---------------- SIGN UP ----------------
+  $("#f-signup").onsubmit = async (e) => {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.target));
+    msg("#signup-msg", "");
+    if (cfg.password_required_at_signup && f.password !== f.password2) return msg("#signup-msg", "Passwords do not match");
+    delete f.password2;
+    if (!cfg.password_required_at_signup) delete f.password;
+    try {
+      const r = await fa.signup({ ...f, role: "Member", metadata: { source: "Acme Portal demo" } });
+      msg("#signup-msg", `✓ Account created for <b>${esc(r.person.name)}</b> from a live face scan. <a href="#" id="go-login">Sign in now →</a>`, "ok");
+      $("#go-login").onclick = (ev) => { ev.preventDefault(); document.querySelector("[data-t=login]").click(); const i = $("#li-id"); if (i) i.value = f.email; };
+      e.target.reset();
+    } catch (err) { if (err.code !== "cancelled") msg("#signup-msg", esc(err.message)); }
+  };
+
+  // ---------------- SIGN IN ----------------
+  function renderLogin() {
+    const box = $("#login-box");
+    if (mode === "face_only") {
+      box.innerHTML = `<h2>Welcome back</h2><div class="muted">This system uses <b>face scan only</b>. No username or password.</div>
+        <button class="btn" id="b-face">🙂 Scan my face to sign in</button><div id="login-msg"></div>`;
+      $("#b-face").onclick = () => doLogin({});
+    } else if (mode === "face_or_password") {
+      box.innerHTML = `<h2>Welcome back</h2><div class="muted">Scan your face, <b>or</b> use your username and password.</div>
+        <button class="btn" id="b-face">🙂 Scan my face to sign in</button>
+        <div class="or">or use your password</div>
+        <form id="f-pw"><label>Username or email</label><input id="li-id" required autocomplete="username"><label>Password</label><input id="li-pw" type="password" required autocomplete="current-password">
+        <button class="btn alt" type="submit">🔑 Sign in with password</button></form><div id="login-msg"></div>`;
+      $("#b-face").onclick = () => doLogin({ method: "face" });
+      $("#f-pw").onsubmit = (e) => { e.preventDefault(); doLogin({ identifier: $("#li-id").value, password: $("#li-pw").value }); };
+    } else {
+      box.innerHTML = `<h2>Welcome back</h2><div class="muted">High-security sign-in: <b>password first, then a live face scan</b>.</div>
+        <form id="f-pw"><label>Username or email</label><input id="li-id" required autocomplete="username"><label>Password</label><input id="li-pw" type="password" required autocomplete="current-password">
+        <button class="btn" type="submit">Continue → face scan</button></form><div id="login-msg"></div>`;
+      $("#f-pw").onsubmit = (e) => { e.preventDefault(); doLogin({ identifier: $("#li-id").value, password: $("#li-pw").value }); };
+    }
+  }
+  async function doLogin(opt) {
+    msg("#login-msg", "");
+    try {
+      const r = await fa.login(opt);
+      if (!r.verified) return msg("#login-msg", esc(r.reason || "Not verified"));
+      // Real apps: send r.token to YOUR backend, which calls /api/v1/token/verify with its secret key.
+      const v = await fa.verifyToken(r.token);
+      $("#login-box").classList.add("hidden"); $("#unlocked").classList.remove("hidden");
+      $("#u-title").textContent = `Welcome, ${r.person.name}!`;
+      $("#u-sub").textContent = { face: "Signed in with a live face scan.", password: "Signed in with username & password.", "password+face": "Signed in with password AND live face scan (2-step)." }[r.method] || "";
+      const p = r.person;
+      $("#u-kv").innerHTML = [["Name", p.name], ["Email", p.email], ["Username", p.username], ["Phone", p.phone], ["Member no.", p.person_code], ["Sign-in method", r.method], ["Face match", r.score ? Math.round(r.score * 100) + "%" : "—"], ["Token check", v.valid ? "✓ valid signature" : "✕ " + v.reason], ["Token", r.token.slice(0, 44) + "…"]]
+        .map(([k, val]) => `<span>${k}</span><b>${esc(val || "—")}</b>`).join("");
+    } catch (err) { if (err.code !== "cancelled") msg("#login-msg", esc(err.message)); }
+  }
+  $("#logout").onclick = () => { $("#unlocked").classList.add("hidden"); $("#login-box").classList.remove("hidden"); renderLogin(); };
+
+  // ---------------- MEMBER LOOKUP (pictures allowed here only) ----------------
+  $("#scan").onclick = async () => {
+    const sk = $("#sk").value.trim(), admin = localStorage.getItem("fid_token");
+    if (!sk && !admin) return ($("#search-out").innerHTML = `<div class="alert err">Paste a secret key, or sign in to the <a href="/">admin dashboard</a> in this browser first.</div>`);
+    const s = new FaceAuth(sk ? { apiUrl: "", apiKey: sk } : { apiUrl: "", authToken: admin });
+    try {
+      const r = await s.search({ top_k: 5, reason: $("#reason").value });
+      const auth = sk ? "api_key=" + encodeURIComponent(sk) : "token=" + encodeURIComponent(admin);
+      const f = r.faces[0];
+      if (!f) return ($("#search-out").innerHTML = `<div class="alert err">${esc(r.message || "No face found")}</div>`);
+      if (!f.candidates.length) return ($("#search-out").innerHTML = `<div class="alert err">No matching member among ${r.database_size} registered people.</div>`);
+      $("#search-out").innerHTML = `<div class="alert ${f.match ? "ok" : "info"}">${f.match ? `Member found: <b>${esc(f.match.person.name)}</b>` : "Only possible matches. Review carefully."}</div>` +
+        f.candidates.map((c) => `<div class="res"><img src="${c.person.photo_url}?${auth}"><div style="flex:1"><b>${esc(c.person.name)}</b> <span class="pill p-${c.confidence}">${Math.round(c.score * 100)}% · ${c.confidence}</span>
+          <div class="muted">${[c.person.email, c.person.phone, c.person.person_code, c.person.role, c.person.group].filter(Boolean).map(esc).join(" · ") || "—"}</div>
+          <div class="muted" style="font-size:12px">${c.last_seen ? "Last activity: " + esc(c.last_seen.ts) : ""}</div></div></div>`).join("");
+    } catch (err) { if (err.code !== "cancelled") $("#search-out").innerHTML = `<div class="alert err">${esc(err.message)}</div>`; }
+  };
+
+  // ---------------- code panel ----------------
+  function renderCode() {
+    const head = `<script src="${O}/static/faceauth.js"><\/script>\n<script>\n  // Key created in Admin → Developers with mode: ${mode}\n  const fa = new FaceAuth({ apiUrl: "${O}", apiKey: "pk_..." });\n\n`;
+    const signup = mode === "face_only"
+      ? `  // Sign-up: details + LIVE face scan (no password in this mode)\n  await fa.signup({ name, email, phone });\n\n`
+      : `  // Sign-up: details + password + LIVE face scan\n  await fa.signup({ name, email, username, password, phone });\n\n`;
+    const login = {
+      face_only: `  // Sign-in: face scan only\n  const r = await fa.login();`,
+      face_or_password: `  // Sign-in: let the user choose…\n  const r = await fa.login();                         // shows "Scan face" / "Password"\n  // …or wire your own buttons:\n  // fa.login({ method: "face" })\n  // fa.passwordLogin(username, password)`,
+      face_and_password: `  // Sign-in: password, then face scan (2-step)\n  const r = await fa.login({ identifier: username, password });`,
+    }[mode];
+    $("#code").textContent = head + signup + login + `\n\n  if (r.verified) {\n    // send r.token to your backend → POST /api/v1/token/verify (secret key)\n  }\n<\/script>`;
+  }
+  setMode(mode);
+</script>
+</body>
+</html>

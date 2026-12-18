@@ -1,0 +1,10 @@
+{
+  "name": "faceid-node",
+  "version": "1.0.0",
+  "description": "AuraScan for Node.js: verify face sign-ins, single sign-on (OpenID Connect), link faces to users, member lookup. Zero dependencies.",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "engines": { "node": ">=18" },
+  "keywords": ["faceid", "face recognition", "login", "sso", "openid connect", "express", "nextjs"],
+  "license": "MIT"
+}

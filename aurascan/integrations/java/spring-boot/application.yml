@@ -1,0 +1,20 @@
+# Spring Boot 3: "Sign in with AuraScan" with configuration only.
+# pom.xml: spring-boot-starter-oauth2-client + spring-boot-starter-security
+# Register in AuraScan → Developers / API → Single sign-on with redirect URL:
+#   https://YOUR-APP/login/oauth2/code/faceid
+spring:
+  security:
+    oauth2:
+      client:
+        registration:
+          faceid:
+            client-id: ${FACEID_CLIENT_ID}
+            client-secret: ${FACEID_CLIENT_SECRET}
+            scope: openid,profile,email
+            authorization-grant-type: authorization_code
+            redirect-uri: "{baseUrl}/login/oauth2/code/{registrationId}"
+            client-name: AuraScan
+        provider:
+          faceid:
+            issuer-uri: https://faceid.myorg.ac.ke      # Spring reads /.well-known/openid-configuration
+            user-name-attribute: sub

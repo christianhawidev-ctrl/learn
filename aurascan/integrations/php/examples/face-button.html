@@ -1,0 +1,12 @@
+<!-- Alternative to single sign-on: a face-scan popup right on your own login page (JS SDK). -->
+<button id="face">🙂 Sign in with face</button>
+<script src="https://faceid.example.com/static/faceauth.js"></script>
+<script>
+  const fa = new FaceAuth({ apiUrl: "https://faceid.example.com", apiKey: "pk_YOUR_PUBLIC_KEY", appName: "My School Portal" });
+  document.getElementById("face").onclick = async () => {
+    const r = await fa.login();
+    if (!r.verified) return;
+    const res = await fetch("/verify.php", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: r.token }) });
+    if (res.ok) location.href = "/dashboard.php"; else alert((await res.json()).message);
+  };
+</script>

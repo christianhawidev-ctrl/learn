@@ -1,0 +1,10 @@
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9
+opencv-python-headless>=4.9
+numpy>=1.26
+openpyxl>=3.1
+fpdf2>=2.7
+cryptography>=42
+# optional: USB relay boards for Doors & Gates
+# pyserial>=3.5

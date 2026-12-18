@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#070b16">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="manifest" href="/kiosk.webmanifest">
+<link rel="icon" href="/static/logo.svg">
+<title>AuraScan Gate</title>
+<style>
+  :root { --bg:#070b16; --panel:rgba(15,21,40,.82); --line:rgba(148,163,209,.18); --text:#eef1fb; --muted:#9aa3bf;
+          --green:#10b981; --red:#ef4444; --amber:#f59e0b; --blue:#6366f1; --grad:linear-gradient(135deg,#8b5cf6,#6366f1,#06b6d4); }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; overflow:hidden; user-select:none; }
+  .hidden { display:none !important; }
+  #stage { position:fixed; inset:0; }
+  video { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; transform:scaleX(-1); background:#000; }
+  video.back { transform:none; }
+  canvas#ov { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
+  .top { position:absolute; left:0; right:0; top:0; display:flex; justify-content:space-between; align-items:center; padding:max(14px,env(safe-area-inset-top)) 18px 14px;
+         background:linear-gradient(180deg,rgba(7,11,22,.85),rgba(7,11,22,0)); }
+  .brand { display:flex; gap:12px; align-items:center; }
+  .logo { width:44px; height:44px; border-radius:14px; background:var(--grad); display:flex; align-items:center; justify-content:center; font-weight:800; font-size:20px; }
+  .org { font-weight:800; font-size:18px; } .place { color:var(--muted); font-size:13px; margin-top:2px; }
+  .right { text-align:right; } .clock { font-size:30px; font-weight:800; letter-spacing:.5px; font-variant-numeric:tabular-nums; } .date { color:var(--muted); font-size:13px; }
+  .pill { display:inline-flex; gap:6px; align-items:center; padding:5px 11px; border-radius:99px; font-size:12px; font-weight:700; background:rgba(16,185,129,.18); color:#6ee7b7; margin-top:6px; }
+  .pill.off { background:rgba(239,68,68,.2); color:#fca5a5; } .pill i { width:8px; height:8px; border-radius:50%; background:currentColor; }
+  .card { position:absolute; left:50%; bottom:max(26px,env(safe-area-inset-bottom)); transform:translateX(-50%); width:min(92vw,620px); border-radius:26px; padding:22px 24px;
+          background:var(--panel); backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px); border:1px solid var(--line); display:flex; gap:18px; align-items:center;
+          box-shadow:0 24px 60px rgba(0,0,0,.45); transition:background .25s, border-color .25s; }
+  .icon { width:74px; height:74px; flex:none; border-radius:22px; display:flex; align-items:center; justify-content:center; font-size:40px; font-weight:900; background:rgba(99,102,241,.2); }
+  .card.ok { border-color:rgba(16,185,129,.6); background:rgba(6,78,59,.86); } .card.ok .icon { background:var(--green); }
+  .card.bad { border-color:rgba(239,68,68,.6); background:rgba(127,29,29,.88); } .card.bad .icon { background:var(--red); }
+  .card.warn { border-color:rgba(245,158,11,.6); background:rgba(120,53,15,.88); } .card.warn .icon { background:var(--amber); }
+  .big { font-size:clamp(22px,4.4vw,34px); font-weight:800; line-height:1.15; } .sub { color:#d6dbef; font-size:clamp(14px,2.4vw,18px); margin-top:4px; }
+  .guide { position:absolute; left:50%; top:46%; width:min(58vw,360px); aspect-ratio:3/4; transform:translate(-50%,-50%); border-radius:48% 48% 44% 44%;
+           border:3px dashed rgba(255,255,255,.35); pointer-events:none; }
+  .screen { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; padding:24px; background:radial-gradient(1200px 600px at 20% 0%,#1e1b4b 0%,var(--bg) 60%); z-index:5; }
+  .box { width:min(440px,100%); background:var(--panel); border:1px solid var(--line); border-radius:24px; padding:28px; text-align:center; }
+  .box h1 { margin:14px 0 6px; font-size:24px; } .box p { color:var(--muted); line-height:1.5; margin:0 0 18px; font-size:15px; }
+  input.code { width:100%; font-size:34px; letter-spacing:10px; text-align:center; padding:14px; border-radius:16px; border:1px solid var(--line); background:#0b1226; color:var(--text); font-weight:800; }
+  input.pin { width:100%; font-size:20px; padding:12px; border-radius:14px; border:1px solid var(--line); background:#0b1226; color:var(--text); text-align:center; }
+  button { font:inherit; } .btn { width:100%; margin-top:12px; padding:15px; border-radius:14px; border:0; background:var(--grad); color:#fff; font-weight:800; font-size:16px; cursor:pointer; }
+  .btn.ghost { background:rgba(148,163,209,.12); color:var(--text); }
+  .err { color:#fca5a5; min-height:20px; margin-top:10px; font-size:14px; }
+  .tap { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; background:rgba(7,11,22,.6); z-index:3; font-size:22px; font-weight:800; text-align:center; padding:30px; }
+  .q { position:absolute; right:18px; top:110px; background:rgba(239,68,68,.22); color:#fecaca; padding:8px 12px; border-radius:12px; font-size:13px; font-weight:700; }
+</style>
+</head>
+<body>
+<!-- Pairing -->
+<div class="screen hidden" id="pair">
+  <div class="box">
+    <div class="logo" style="margin:0 auto;width:64px;height:64px;font-size:28px">A</div>
+    <h1>Pair this gate tablet</h1>
+    <p>In AuraScan on the computer go to <b>Face Devices &amp; Tablets → Gate tablets</b>, click <b>Add tablet</b> and type the 6-digit code here.</p>
+    <input class="code" id="code" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="••••••">
+    <button class="btn" id="pairbtn">Pair tablet</button>
+    <div class="err" id="perr"></div>
+  </div>
+</div>
+<!-- Secure link needed -->
+<div class="screen hidden" id="insecure">
+  <div class="box">
+    <div class="logo" style="margin:0 auto;width:64px;height:64px;font-size:28px">🔒</div>
+    <h1>The camera needs a secure link</h1>
+    <p>Phones and tablets only allow the camera on <b>https://</b> links. On the AuraScan computer start <b>START-AURASCAN-HTTPS.bat</b> and open<br><b id="httpsurl"></b><br>on this tablet (accept the security warning once), or use your public AuraScan link.</p>
+    <button class="btn ghost" onclick="location.reload()">Try again</button>
+  </div>
+</div>
+<!-- Exit menu -->
+<div class="screen hidden" id="menu">
+  <div class="box">
+    <h1>Gate tablet settings</h1>
+    <div id="pinrow"><p id="pinhint">Enter the kiosk PIN (or an AuraScan admin password).</p><input class="pin" id="pin" type="password" autocomplete="off"><button class="btn" id="pinok">Unlock</button><div class="err" id="pinerr"></div></div>
+    <div id="opts" class="hidden">
+      <button class="btn ghost" id="o-cam">🔄 Switch front / back camera</button>
+      <button class="btn ghost" id="o-voice">🔊 Voice greeting: on</button>
+      <button class="btn ghost" id="o-sync">⬆ Send offline captures now</button>
+      <button class="btn ghost" id="o-repair">🔗 Pair again</button>
+      <button class="btn ghost" id="o-dash">🖥 Open the AuraScan dashboard</button>
+      <button class="btn" id="o-close">Back to the gate screen</button>
+    </div>
+  </div>
+</div>
+
+<div id="stage" class="hidden">
+  <video id="v" playsinline autoplay muted></video>
+  <canvas id="ov"></canvas>
+  <div class="guide" id="guide"></div>
+  <div class="top">
+    <div class="brand" id="brand"><div class="logo">A</div><div><div class="org" id="org">AuraScan</div><div class="place" id="place">Gate</div></div></div>
+    <div class="right"><div class="clock" id="clock">--:--</div><div class="date" id="date"></div><div class="pill" id="net"><i></i><span>Online</span></div></div>
+  </div>
+  <div class="q hidden" id="queue"></div>
+  <div class="card" id="card"><div class="icon" id="icon">👋</div><div><div class="big" id="big">Look at the camera</div><div class="sub" id="sub">Stand in front of the tablet, one person at a time.</div></div></div>
+  <div class="tap hidden" id="tap">Tap anywhere to start the gate camera</div>
+</div>
+
+<script>
+"use strict";
+const $ = (s) => document.querySelector(s);
+const LS = { get: (k, d) => { try { return localStorage.getItem("ask_" + k) ?? d; } catch { return d; } }, set: (k, v) => { try { localStorage.setItem("ask_" + k, v); } catch {} } };
+let TOKEN = LS.get("token", ""), CFG = JSON.parse(LS.get("cfg", "{}") || "{}");
+let stream = null, busy = false, online = true, lastOkAt = 0, facing = LS.get("facing", "user"), voice = LS.get("voice", "1") === "1";
+let lastSpoken = {}, idleTimer = null, lastQueued = 0, prevSig = null;
+const FD = ("FaceDetector" in window) ? (() => { try { return new FaceDetector({ fastMode: true, maxDetectedFaces: 3 }); } catch { return null; } })() : null;
+
+if ("serviceWorker" in navigator && (location.protocol === "https:" || ["localhost", "127.0.0.1"].includes(location.hostname))) navigator.serviceWorker.register("/sw.js").catch(() => {});
+
+async function api(path, body, method) {
+  const r = await fetch(path, { method: method || (body ? "POST" : "GET"), headers: { "Content-Type": "application/json", "X-Kiosk-Token": TOKEN }, body: body ? JSON.stringify(body) : undefined, cache: "no-store" });
+  let j = {}; try { j = await r.json(); } catch {}
+  if (!r.ok) { const e = new Error(j.detail || ("HTTP " + r.status)); e.status = r.status; throw e; }
+  return j;
+}
+
+/* ---------------- offline queue (IndexedDB) ---------------- */
+const DB = { db: null,
+  open() { return this.db ? Promise.resolve(this.db) : new Promise((res, rej) => { const q = indexedDB.open("aurascan-kiosk", 1); q.onupgradeneeded = () => q.result.createObjectStore("q", { keyPath: "id", autoIncrement: true }); q.onsuccess = () => res(this.db = q.result); q.onerror = () => rej(q.error); }); },
+  async tx(mode, fn) { const db = await this.open(); return new Promise((res, rej) => { const t = db.transaction("q", mode); const st = t.objectStore("q"); const out = fn(st); t.oncomplete = () => res(out && out.result !== undefined ? out.result : out); t.onerror = () => rej(t.error); }); },
+  add(item) { return this.tx("readwrite", (s) => s.add(item)); },
+  count() { return this.tx("readonly", (s) => s.count()); },
+  async take(n) { const db = await this.open(); return new Promise((res) => { const out = []; const t = db.transaction("q", "readonly"); t.objectStore("q").openCursor().onsuccess = (e) => { const c = e.target.result; if (c && out.length < n) { out.push(c.value); c.continue(); } else res(out); }; }); },
+  del(ids) { return this.tx("readwrite", (s) => ids.forEach((i) => s.delete(i))); },
+};
+async function showQueue() { try { const n = await DB.count(); $("#queue").classList.toggle("hidden", !n); $("#queue").textContent = `📦 ${n} offline capture${n === 1 ? "" : "s"} waiting to upload`; return n; } catch { return 0; } }
+
+/* ---------------- screens ---------------- */
+function show(id) { ["#pair", "#insecure", "#menu"].forEach((s) => $(s).classList.toggle("hidden", s !== id)); $("#stage").classList.toggle("hidden", !!id && id !== "#menu"); }
+
+async function pair() {
+  $("#perr").textContent = ""; $("#pairbtn").disabled = true;
+  try {
+    const r = await fetch("/api/kiosk/pair", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code: $("#code").value, device: navigator.userAgent.slice(0, 180) }) });
+    const j = await r.json(); if (!r.ok) throw new Error(j.detail || "Could not pair");
+    TOKEN = j.token; CFG = j.config; LS.set("token", TOKEN); LS.set("cfg", JSON.stringify(CFG)); start();
+  } catch (e) { $("#perr").textContent = e.message === "Failed to fetch" ? "Can't reach AuraScan. Check the Wi-Fi." : e.message; }
+  finally { $("#pairbtn").disabled = false; }
+}
+$("#pairbtn").onclick = pair; $("#code").addEventListener("keydown", (e) => e.key === "Enter" && pair());
+
+/* ---------------- camera ---------------- */
+async function camera() {
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+  const v = $("#v"); v.srcObject = stream; v.classList.toggle("back", facing !== "user"); await v.play().catch(() => {});
+}
+const cap = document.createElement("canvas");
+function grab(maxW = 640, q = 0.8) {
+  const v = $("#v"); if (!v.videoWidth) return null;
+  const s = Math.min(1, maxW / v.videoWidth); cap.width = Math.round(v.videoWidth * s); cap.height = Math.round(v.videoHeight * s);
+  cap.getContext("2d").drawImage(v, 0, 0, cap.width, cap.height); return cap.toDataURL("image/jpeg", q);
+}
+function signature() { // tiny grayscale thumbnail to notice when the scene changes (offline without FaceDetector)
+  const c = document.createElement("canvas"); c.width = 24; c.height = 18; const v = $("#v"); c.getContext("2d").drawImage(v, 0, 0, 24, 18);
+  const d = c.getContext("2d").getImageData(0, 0, 24, 18).data; const g = []; for (let i = 0; i < d.length; i += 4) g.push((d[i] + d[i + 1] + d[i + 2]) / 3); return g;
+}
+
+/* ---------------- display ---------------- */
+function card(kind, icon, big, sub, holdMs) {
+  const c = $("#card"); c.className = "card " + (kind || ""); $("#icon").textContent = icon; $("#big").textContent = big; $("#sub").textContent = sub || "";
+  clearTimeout(idleTimer); if (holdMs) idleTimer = setTimeout(idle, holdMs);
+}
+function idle() { card("", "👋", "Look at the camera", online ? "Stand in front of the tablet, one person at a time." : "Offline: faces are saved and sent when the network is back."); }
+function say(text, key) {
+  if (!voice || !("speechSynthesis" in window)) return; const t = Date.now(); if (lastSpoken[key] && t - lastSpoken[key] < 15000) return; lastSpoken[key] = t;
+  try { const u = new SpeechSynthesisUtterance(text); u.rate = 1; speechSynthesis.cancel(); speechSynthesis.speak(u); } catch {}
+}
+const ACT = { check_in: "Checked in", check_out: "Checked out · goodbye", back_in: "Welcome back", seen: "Already checked in today", passage: "Recorded" };
+function drawBoxes(res) {
+  const cv = $("#ov"), v = $("#v"); cv.width = cv.clientWidth; cv.height = cv.clientHeight; const g = cv.getContext("2d"); g.clearRect(0, 0, cv.width, cv.height);
+  if (!res || !res.faces) return;
+  const sc = Math.max(cv.width / res.width, cv.height / res.height), ox = (cv.width - res.width * sc) / 2, oy = (cv.height - res.height * sc) / 2;
+  for (const f of res.faces) {
+    let [x, y, w, h] = f.box; x = x * sc + ox; y = y * sc + oy; w *= sc; h *= sc; if (facing === "user") x = cv.width - x - w;
+    g.lineWidth = 5; g.strokeStyle = { granted: "#10b981", denied: "#ef4444", spoof: "#ef4444", unknown: "#f59e0b" }[f.status] || "#a5b4fc";
+    g.beginPath(); g.roundRect ? g.roundRect(x, y, w, h, 18) : g.rect(x, y, w, h); g.stroke();
+  }
+}
+function showResult(res) {
+  drawBoxes(res);
+  const faces = (res.faces || []).filter((f) => f.status !== "too_far");
+  if (!faces.length) { const far = (res.faces || []).find((f) => f.status === "too_far"); if (far) card("", "↔", "Come closer", "Move a little closer to the tablet.", 1500); return; }
+  const f = faces.sort((a, b) => b.box[2] - a.box[2])[0];
+  if (f.status === "granted" && f.action) {
+    const first = (f.name || "").split(" ")[0];
+    card("ok", "✓", (f.action === "check_out" ? "Goodbye, " : "Welcome, ") + f.name, `${ACT[f.action] || "Recorded"} · ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}${f.group ? " · " + f.group : ""}${f.rollcall ? " · marked SAFE" : ""}`, 3500);
+    say(f.action === "check_out" ? `Goodbye ${first}` : `Welcome ${first}`, f.name);
+  } else if (f.status === "granted") card("ok", "✓", f.name, "Recognised", 2500);
+  else if (f.status === "denied") { card("bad", "✕", "Access denied", f.name ? `${f.name}: please see the office.` : "Please see the office.", 4000); say("Access denied", "denied" + f.name); }
+  else if (f.status === "spoof") { card("bad", "⚠", "Fake face detected", "Photos and screens are not accepted. Show your real face.", 4000); say("Fake face detected", "spoof"); }
+  else if (f.status === "unknown") card("warn", "?", "Not recognised", "You are not registered. Please see the office.", 3000);
+  else if (["verifying", "challenge"].includes(f.status)) card("", "◎", f.prompt || "Checking it's really you…", "Hold still and look at the camera.", 2000);
+}
+function setOnline(v) {
+  if (online === v) return; online = v; const n = $("#net"); n.classList.toggle("off", !v); n.querySelector("span").textContent = v ? "Online" : "Offline · saving faces";
+  if (v) { idle(); flush(); } else card("warn", "📶", "Offline mode", "Faces are saved on this tablet and sent when the network is back.", 4000);
+}
+
+/* ---------------- main loop ---------------- */
+async function tick() {
+  if (busy || document.hidden || !$("#menu").classList.contains("hidden")) return;
+  busy = true;
+  try {
+    if (online || Date.now() - lastOkAt > 15000) {
+      const img = grab(); if (!img) return;
+      try {
+        const res = await api("/api/kiosk/frame", { image: img }); lastOkAt = Date.now(); setOnline(true); showResult(res);
+      } catch (e) {
+        if (e.status === 401) { TOKEN = ""; LS.set("token", ""); show("#pair"); return; }
+        if (e.status) { card("warn", "!", "Problem", e.message, 3000); return; }
+        setOnline(false); await offlineCapture();
+      }
+    } else await offlineCapture();
+  } finally { busy = false; }
+}
+async function offlineCapture() {
+  const t = Date.now(); if (t - lastQueued < 2000) return;
+  let worth = false;
+  if (FD) { try { const faces = await FD.detect($("#v")); worth = faces.some((f) => f.boundingBox.width > 70); } catch { worth = false; } }
+  else { const sig = signature(); if (prevSig) { let d = 0; for (let i = 0; i < sig.length; i++) d += Math.abs(sig[i] - prevSig[i]); worth = d / sig.length > 9; } prevSig = sig; if (t - lastQueued > 20000) worth = worth || false; }
+  if (!worth) return;
+  const n = await showQueue(); if (n >= 1500) return;
+  const img = grab(640, 0.72); if (!img) return; lastQueued = t;
+  await DB.add({ image: img, at: t / 1000 }); showQueue();
+  card("warn", "📦", "Saved", "Offline: your arrival is saved on this tablet and will be recorded when the network is back.", 2500);
+}
+let flushing = false;
+async function flush() {
+  if (flushing || !TOKEN) return; flushing = true;
+  try {
+    for (let round = 0; round < 100; round++) {
+      const batch = await DB.take(15); if (!batch.length) break;
+      await api("/api/kiosk/backlog", { items: batch.map((b) => ({ image: b.image, at: b.at })), clock: Date.now() / 1000 });
+      await DB.del(batch.map((b) => b.id)); await showQueue();
+    }
+  } catch (e) { if (e.status === 401) { show("#pair"); } }
+  finally { flushing = false; showQueue(); }
+}
+async function beat() {
+  if (!TOKEN) return;
+  let battery = ""; try { if (navigator.getBattery) { const b = await navigator.getBattery(); battery = Math.round(b.level * 100) + "%" + (b.charging ? " charging" : ""); } } catch {}
+  try { const r = await api("/api/kiosk/heartbeat", { battery, queued: await DB.count().catch(() => 0) }); CFG = r.config; LS.set("cfg", JSON.stringify(CFG)); paintCfg(); setOnline(true); flush(); }
+  catch (e) { if (e.status === 401) { TOKEN = ""; LS.set("token", ""); show("#pair"); } else if (!e.status) setOnline(false); }
+}
+function paintCfg() { $("#org").textContent = CFG.org || "AuraScan"; $("#place").textContent = CFG.checkpoint || CFG.name || "Gate"; document.title = (CFG.name || "Gate") + " · AuraScan"; }
+function clock() { const d = new Date(); $("#clock").textContent = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }); $("#date").textContent = d.toLocaleDateString([], { weekday: "long", day: "numeric", month: "long" }); }
+let wake = null; async function keepAwake() { try { if ("wakeLock" in navigator) { wake = await navigator.wakeLock.request("screen"); } } catch {} }
+document.addEventListener("visibilitychange", () => { if (!document.hidden) keepAwake(); });
+
+async function start() {
+  if (!window.isSecureContext) { $("#httpsurl").textContent = `https://${location.hostname}:8443/kiosk`; show("#insecure"); return; }
+  if (!TOKEN) { show("#pair"); return; }
+  show(null); paintCfg(); clock(); idle(); showQueue();
+  try { await camera(); } catch (e) { $("#tap").classList.remove("hidden"); $("#tap").textContent = "Allow the camera for this page, then tap here."; }
+  keepAwake(); beat();
+}
+$("#tap").onclick = async () => { try { await document.documentElement.requestFullscreen?.(); } catch {} try { await camera(); $("#tap").classList.add("hidden"); } catch (e) { $("#tap").textContent = "Camera blocked: allow it in the browser settings for this site, then tap again."; } };
+document.addEventListener("click", () => { if (!document.fullscreenElement && document.documentElement.requestFullscreen && TOKEN) document.documentElement.requestFullscreen().catch(() => {}); }, { once: true });
+
+/* exit: hold the logo for 3 seconds */
+let holdT = null;
+const brand = $("#brand");
+brand.addEventListener("pointerdown", () => { holdT = setTimeout(openMenu, 3000); });
+["pointerup", "pointerleave", "pointercancel"].forEach((e) => brand.addEventListener(e, () => clearTimeout(holdT)));
+function openMenu() { $("#pin").value = ""; $("#pinerr").textContent = ""; $("#pinrow").classList.remove("hidden"); $("#opts").classList.add("hidden"); $("#menu").classList.remove("hidden"); $("#pinhint").textContent = CFG.has_exit_pin ? "Enter the kiosk PIN." : "Enter an AuraScan admin password."; setTimeout(() => $("#pin").focus(), 50); }
+$("#pinok").onclick = async () => {
+  try { await api("/api/kiosk/exit", { pin: $("#pin").value }); $("#pinrow").classList.add("hidden"); $("#opts").classList.remove("hidden"); $("#o-voice").textContent = "🔊 Voice greeting: " + (voice ? "on" : "off"); }
+  catch (e) { $("#pinerr").textContent = e.status ? e.message : "Offline: the PIN can only be checked when AuraScan is reachable."; }
+};
+$("#pin").addEventListener("keydown", (e) => e.key === "Enter" && $("#pinok").click());
+$("#o-close").onclick = () => $("#menu").classList.add("hidden");
+$("#o-cam").onclick = async () => { facing = facing === "user" ? "environment" : "user"; LS.set("facing", facing); await camera().catch(() => {}); $("#menu").classList.add("hidden"); };
+$("#o-voice").onclick = () => { voice = !voice; LS.set("voice", voice ? "1" : "0"); $("#o-voice").textContent = "🔊 Voice greeting: " + (voice ? "on" : "off"); };
+$("#o-sync").onclick = async () => { await flush(); $("#menu").classList.add("hidden"); };
+$("#o-repair").onclick = () => { TOKEN = ""; LS.set("token", ""); $("#menu").classList.add("hidden"); show("#pair"); };
+$("#o-dash").onclick = () => { location.href = "/"; };
+
+setInterval(clock, 1000);
+setInterval(tick, 700);
+setInterval(beat, 30000);
+
+/* ---------------- 3.6: the tablet's exact position (saved with every sighting it makes) ---------------- */
+let GEO = { watch: null, last: null, sent: null };
+function geoDist(a, b) { const R = 6371000, p1 = a.lat * Math.PI / 180, p2 = b.lat * Math.PI / 180, dp = p2 - p1, dl = (b.lon - a.lon) * Math.PI / 180;
+  const h = Math.sin(dp / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) ** 2; return 2 * R * Math.asin(Math.sqrt(h)); }
+function geoSend(force) {
+  const f = GEO.last; if (!f || !TOKEN) return;
+  if (!force && GEO.sent && Date.now() - GEO.sent.at < 60000 && geoDist(f, GEO.sent) < 15 && f.acc >= GEO.sent.acc * 0.6) return;
+  api("/api/kiosk/geo", { lat: f.lat, lon: f.lon, acc: f.acc, alt: f.alt, speed: f.speed, heading: f.heading }).then((r) => { if (r && r.off) geoStop(); else GEO.sent = { ...f, at: Date.now() }; }).catch(() => {});
+}
+function geoStart() {
+  if (GEO.watch != null || !navigator.geolocation || !window.isSecureContext) return;
+  try { GEO.watch = navigator.geolocation.watchPosition((p) => { GEO.last = { lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy, alt: p.coords.altitude, speed: p.coords.speed, heading: p.coords.heading }; geoSend(false); },
+    (e) => { if (e && e.code === 1) geoStop(); }, { enableHighAccuracy: true, maximumAge: 10000, timeout: 60000 }); } catch {}
+}
+function geoStop() { if (GEO.watch != null) { try { navigator.geolocation.clearWatch(GEO.watch); } catch {} } GEO.watch = null; }
+setInterval(() => { if (TOKEN) { geoStart(); geoSend(false); } }, 30000);
+setTimeout(() => { if (TOKEN) geoStart(); }, 4000);
+window.addEventListener("online", () => { lastOkAt = 0; beat(); });
+start();
+</script>
+</body>
+</html>

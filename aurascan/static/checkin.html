@@ -1,0 +1,427 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#7c3aed">
+<meta name="robots" content="noindex">
+<title>Check in · AuraScan</title>
+<style>
+  :root{--bg:#f6f5fb;--panel:#fff;--text:#14122b;--muted:#6b6880;--line:#e6e3f1;--ok:#10b981;--warn:#f59e0b;--bad:#ef4444;--brand:linear-gradient(135deg,#7c3aed,#06b6d4)}
+  :root[data-theme=dark]{--bg:#0d0c1d;--panel:#16152b;--text:#efeefe;--muted:#a3a0bd;--line:#2a2847}
+  *{box-sizing:border-box} html,body{margin:0}
+  body{font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);padding:14px 14px 40px;min-height:100vh}
+  .top{display:flex;align-items:center;gap:10px;max-width:520px;margin:0 auto 12px;font-weight:800}
+  .top i{width:34px;height:34px;border-radius:10px;background:var(--brand);display:grid;place-items:center;color:#fff;font-style:normal}
+  .top span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .theme{width:38px;height:38px;border-radius:12px;border:1px solid var(--line);background:var(--panel);color:var(--text);font-size:17px;cursor:pointer;padding:0}
+  .card{max-width:520px;margin:0 auto 12px;background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:18px;box-shadow:0 10px 30px rgba(20,18,43,.06)}
+  h1{font-size:21px;margin:0 0 2px} h2{font-size:16px;margin:0 0 8px} .muted{color:var(--muted);font-size:13.5px}
+  button{font:inherit;border:0;border-radius:14px;padding:14px 16px;font-weight:700;cursor:pointer;width:100%;color:var(--text)}
+  .primary{background:var(--brand);color:#fff} .ghost{background:transparent;border:1px solid var(--line)} .danger{background:rgba(239,68,68,.12);color:#dc2626;border:1px solid rgba(239,68,68,.4)}
+  button:disabled{opacity:.5;cursor:default}
+  .acts{display:grid;gap:10px;margin-top:14px} .acts button{font-size:16.5px;padding:16px}
+  .hidden{display:none!important}
+  .note{padding:12px;border-radius:12px;background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.4);font-size:13.5px;margin-top:10px}
+  .okbox{padding:12px;border-radius:12px;background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.45);font-size:14px;margin-top:10px}
+  .badbox{padding:12px;border-radius:12px;background:rgba(239,68,68,.1);border:1px solid rgba(239,68,68,.4);font-size:14px;margin-top:10px}
+  .big{font-size:38px;font-weight:800;font-variant-numeric:tabular-nums;line-height:1.1}
+  .q{display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:700;color:#fff;vertical-align:middle}
+  .bar{height:8px;border-radius:5px;background:var(--line);overflow:hidden;margin-top:8px} .bar i{display:block;height:100%;width:0;background:var(--brand);transition:width .4s}
+  .mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13.5px;word-break:break-all}
+  .kv{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;margin-top:10px;font-size:14px} .kv b{font-weight:600;color:var(--muted)}
+  .cam{position:relative;width:100%;aspect-ratio:3/4;max-height:62vh;border-radius:18px;overflow:hidden;background:#000;margin-top:12px}
+  .cam video{width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+  .cam .ring{position:absolute;inset:12% 16%;border-radius:50%;border:4px solid rgba(255,255,255,.75);box-shadow:0 0 0 999px rgba(0,0,0,.35);transition:border-color .2s}
+  .cam .ring.ok{border-color:#10b981} .cam .ring.warn{border-color:#f59e0b} .cam .ring.bad{border-color:#ef4444}
+  .prompt{position:absolute;left:10px;right:10px;bottom:12px;text-align:center;color:#fff;font-weight:700;font-size:16px;text-shadow:0 1px 4px rgba(0,0,0,.7)}
+  .chip{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:12.5px;font-weight:700;border:1px solid var(--line)}
+  .share{position:sticky;top:0;z-index:5;max-width:520px;margin:0 auto 12px;border-radius:16px;padding:12px 14px;color:#fff;background:linear-gradient(135deg,#059669,#0891b2);
+    display:flex;gap:10px;align-items:center;box-shadow:0 10px 30px rgba(5,150,105,.35)}
+  .share .dot{width:12px;height:12px;border-radius:50%;background:#fff;animation:p 1.4s infinite} @keyframes p{50%{opacity:.25}}
+  .share div{flex:1;font-size:13.5px} .share button{width:auto;padding:9px 14px;background:#fff;color:#047857;border-radius:12px}
+  .sw{display:flex;align-items:flex-start;gap:12px;margin-top:12px;font-size:14.5px;cursor:pointer} .sw input{width:24px;height:24px;flex:none;margin-top:1px}
+  a{color:#7c3aed} ul{padding-left:20px;margin:8px 0} li{margin:3px 0}
+  .links{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px} .links a,.links button{flex:1 1 140px;text-align:center;text-decoration:none;font-size:13.5px;padding:10px;border-radius:12px;border:1px solid var(--line);color:var(--text);font-weight:600;background:transparent}
+</style>
+</head>
+<body>
+<div class="share hidden" id="share"><span class="dot"></span><div><b>Sharing your live location</b><br><span id="sh-txt">…</span></div><button id="sh-stop">Stop</button></div>
+<div class="top"><i>◎</i><span id="org">AuraScan</span><button class="theme" id="theme" aria-label="Switch light / dark theme" title="Light / dark">🌙</button></div>
+
+<div class="card" id="c-load"><div class="muted">Loading…</div></div>
+<div class="card hidden" id="c-err"><h1>Link not working</h1><p class="muted" id="err"></p></div>
+
+<!-- first time: what is collected -->
+<div class="card hidden" id="c-consent">
+  <h1>Before you start</h1>
+  <p class="muted">This is <b id="cn-name"></b>'s personal check-in link for <b id="cn-org"></b>.</p>
+  <ul class="muted" style="font-size:14px">
+    <li>Each time you check in or out, your phone's <b>exact GPS location</b> (latitude, longitude, accuracy) is saved with the time.</li>
+    <li>A <b>live face scan</b> confirms it is really you. A photo or someone else's face is refused.</li>
+    <li id="cn-photo">A picture of that moment is kept as proof.</li>
+    <li id="cn-shift">After checking in you may <b>choose</b> to share your live location until you check out. It is always shown on screen and you can stop it at any time.</li>
+    <li>Only the organisation's admins and operators can see your location.</li>
+  </ul>
+  <div class="acts"><button class="primary" id="cn-ok">I understand, continue</button></div>
+</div>
+
+<!-- main -->
+<div class="card hidden" id="c-main">
+  <div class="muted" id="hello">Hello</div>
+  <h1 id="name">…</h1>
+  <div class="muted" id="meta"></div>
+  <div id="today" style="margin-top:10px"></div>
+  <div id="insecure" class="note hidden">Your phone only shares its exact location on the secure (https) address. Ask for the https link
+    (the admin starts AuraScan with START-AURASCAN-HTTPS.bat), or open <b class="mono" id="httpsurl"></b>.</div>
+  <div class="acts" id="acts">
+    <button class="primary" data-mode="in">✅ Check in</button>
+    <button class="ghost" data-mode="out">🏁 Check out</button>
+    <button class="ghost" data-mode="visit">📍 I am here (report my location)</button>
+  </div>
+</div>
+
+<!-- step 1: exact location -->
+<div class="card hidden" id="c-loc">
+  <h2>Step 1 of 2 · Your exact location</h2>
+  <div class="muted">Accuracy now <span class="q" id="qual" style="background:#94a3b8">waiting</span></div>
+  <div class="big" id="acc">±– m</div>
+  <div class="bar"><i id="accbar"></i></div>
+  <div class="mono muted" id="coords" style="margin-top:6px">Getting GPS…</div>
+  <div class="muted" id="samples" style="margin-top:4px"></div>
+  <div class="muted" id="tip" style="margin-top:8px">Outdoors or near a window is best. Wait a few seconds for the number to drop.</div>
+  <div id="locerr" class="badbox hidden"></div>
+  <div class="acts">
+    <button class="primary" id="loc-next" disabled>Next: face scan →</button>
+    <button class="ghost hidden" id="loc-rough">Continue with this rough location</button>
+    <button class="ghost" id="loc-cancel">Cancel</button>
+  </div>
+</div>
+
+<!-- step 2: live face -->
+<div class="card hidden" id="c-face">
+  <h2>Step 2 of 2 · Live face scan</h2>
+  <div class="muted">Hold the phone at eye level. When asked, turn your head slightly to one side and back.</div>
+  <div class="cam"><video id="video" playsinline muted autoplay></video><div class="ring" id="ring"></div><div class="prompt" id="prompt">Starting the camera…</div></div>
+  <div class="muted" id="face-gps" style="margin-top:8px"></div>
+  <div class="acts"><button class="ghost" id="face-cancel">Cancel</button></div>
+</div>
+
+<!-- result -->
+<div class="card hidden" id="c-done">
+  <div id="d-box"></div>
+  <div class="kv" id="d-kv"></div>
+  <div class="links" id="d-links"></div>
+  <div id="d-shift" class="hidden" style="margin-top:14px;border-top:1px solid var(--line);padding-top:12px">
+    <label class="sw"><input type="checkbox" id="sh-on"><span><b>Share my live location until I check out</b><br>
+      <span class="muted" id="sh-help"></span></span></label>
+  </div>
+  <div class="acts"><button class="ghost" id="d-back">Done</button></div>
+</div>
+
+<!-- sharing status -->
+<div class="card hidden" id="c-sharing">
+  <h2>📍 Live location is ON</h2>
+  <div class="muted">Keep this page open. The screen stays on while sharing. On iPhone, sharing pauses if you switch apps or lock the phone.</div>
+  <div class="kv" id="s-kv"></div>
+  <div class="acts"><button class="danger" id="s-stop">Stop sharing</button></div>
+</div>
+
+<script src="/static/where.js"></script>
+<script>
+(() => {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const T = new URLSearchParams(location.search).get("t") || "";
+  const show = (...ids) => ["c-load", "c-err", "c-consent", "c-main", "c-loc", "c-face", "c-done", "c-sharing"].forEach((c) => $(c).classList.toggle("hidden", !ids.includes(c)));
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  let INFO = null, MODE = "in", ROUGH = false;
+
+  // ---- theme switch (light / dark)
+  const root = document.documentElement;
+  const setTheme = (t) => { root.dataset.theme = t; $("theme").textContent = t === "dark" ? "☀️" : "🌙"; try { localStorage.setItem("aura_theme", t); } catch {} };
+  setTheme((() => { try { return localStorage.getItem("aura_theme"); } catch { return null; } })() || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
+  $("theme").onclick = () => setTheme(root.dataset.theme === "dark" ? "light" : "dark");
+
+  async function api(path, body) {
+    const r = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {});
+    let j = null; try { j = await r.json(); } catch {}
+    if (!r.ok) { const e = new Error((j && (j.detail && (j.detail.message || j.detail))) || ("Error " + r.status)); e.status = r.status; throw e; }
+    return j;
+  }
+  function fail(msg) { $("err").textContent = msg; show("c-err"); }
+
+  // ---- Plus Code (Open Location Code, 11 digits ≈ 3 m), degrees-minutes-seconds
+  const OLC = "23456789CFGHJMPQRVWX";
+  function plusCode(lat, lon) {
+    lat = Math.min(Math.max(lat, -90), 90); if (lat === 90) lat -= 1e-9; lon = ((lon + 180) % 360 + 360) % 360 - 180;
+    let la = Math.floor(Math.round((lat + 90) * 40000 * 1e6) / 1e6), lo = Math.floor(Math.round((lon + 180) * 32000 * 1e6) / 1e6);
+    const grid = OLC[(la % 5) * 4 + (lo % 4)]; la = Math.floor(la / 5); lo = Math.floor(lo / 4);
+    let p = ""; for (let i = 0; i < 5; i++) { p = OLC[la % 20] + OLC[lo % 20] + p; la = Math.floor(la / 20); lo = Math.floor(lo / 20); }
+    return p.slice(0, 8) + "+" + p.slice(8) + grid;
+  }
+  function dms(lat, lon) {
+    const one = (v, a, b) => { const h = v >= 0 ? a : b; v = Math.abs(v); const d = Math.floor(v), m = Math.floor((v - d) * 60), s = (v - d - m / 60) * 3600; return `${d}°${String(m).padStart(2, "0")}'${s.toFixed(1).padStart(4, "0")}"${h}`; };
+    return one(lat, "N", "S") + " " + one(lon, "E", "W");
+  }
+  const fmtD = (m) => m == null ? "" : m < 1000 ? Math.round(m) + " m" : (m / 1000).toFixed(1) + " km";
+
+  // ---- start
+  async function load() {
+    if (!T) return fail("This link is incomplete. Open the whole link you were sent.");
+    try { INFO = await api("/api/checkin/info?t=" + encodeURIComponent(T)); } catch (e) { return fail(e.message); }
+    $("org").textContent = INFO.org; document.title = "Check in · " + INFO.org;
+    if (!INFO.consent) {
+      $("cn-name").textContent = INFO.name; $("cn-org").textContent = INFO.org;
+      $("cn-photo").classList.toggle("hidden", !INFO.photo); $("cn-shift").classList.toggle("hidden", !INFO.shift.enabled);
+      show("c-consent"); return;
+    }
+    main();
+    resumeSharing();
+  }
+  $("cn-ok").onclick = async () => { try { await api("/api/checkin/consent", { t: T }); INFO.consent = true; main(); } catch (e) { fail(e.message); } };
+
+  function main() {
+    $("hello").textContent = (new Date().getHours() < 12 ? "Good morning" : new Date().getHours() < 17 ? "Good afternoon" : "Good evening") + ",";
+    $("name").textContent = INFO.name;
+    $("meta").textContent = [INFO.code, INFO.group].filter(Boolean).join(" · ");
+    const t = INFO.today || {};
+    $("today").innerHTML = t.check_in
+      ? `<span class="chip">✅ In at ${esc(t.check_in.slice(11, 16))}</span> ${t.check_out ? `<span class="chip">🏁 Out at ${esc(t.check_out.slice(11, 16))}</span>` : ""}`
+      : `<span class="chip">Not checked in today</span>`;
+    const ins = !window.isSecureContext;
+    $("insecure").classList.toggle("hidden", !ins);
+    if (ins) $("httpsurl").textContent = "https://" + location.hostname + ":8443" + location.pathname + location.search;
+    document.querySelectorAll("#acts button").forEach((b) => { b.disabled = ins; });
+    const inBtn = document.querySelector('[data-mode="in"]'), outBtn = document.querySelector('[data-mode="out"]');
+    // the most likely action first
+    if (t.check_in && !t.check_out) { outBtn.className = "primary"; inBtn.className = "ghost"; } else { inBtn.className = "primary"; outBtn.className = "ghost"; }
+    show("c-main");
+  }
+  document.querySelectorAll("#acts button").forEach((b) => (b.onclick = () => { MODE = b.dataset.mode; startLoc(); }));
+
+  // ---- step 1: exact GPS (several readings, combined by accuracy)
+  let watch = null, fixes = [], best = null, locTimer = null, locStart = 0;
+  function combined() {
+    const now = Date.now();
+    fixes = fixes.filter((f) => now - f.at < 30000);
+    if (!fixes.length) return null;
+    const b = fixes.reduce((a, f) => (f.acc < a.acc ? f : a));
+    const use = fixes.filter((f) => f.acc <= b.acc * 1.5);
+    let w = 0, la = 0, lo = 0;
+    use.forEach((f) => { const k = 1 / Math.max(f.acc, 1) ** 2; w += k; la += f.lat * k; lo += f.lon * k; });
+    return { lat: la / w, lon: lo / w, acc: b.acc, alt: b.alt, speed: b.speed, heading: b.heading, samples: use.length, at: b.at, ts: b.ts };
+  }
+  function gpsPayload() { const c = combined(); return c ? { lat: c.lat, lon: c.lon, acc: c.acc, alt: c.alt, speed: c.speed, heading: c.heading, samples: c.samples, age_ms: Math.max(0, Date.now() - c.at) } : null; }
+  function watchGps(onFix, onErr) {
+    if (watch != null) return;
+    watch = navigator.geolocation.watchPosition((p) => {
+      const f = { lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy, alt: p.coords.altitude, speed: p.coords.speed, heading: p.coords.heading, at: Date.now() };
+      fixes.push(f); if (fixes.length > 60) fixes.shift();
+      onFix && onFix(f);
+    }, (e) => onErr && onErr(e), { enableHighAccuracy: true, maximumAge: 0, timeout: 30000 });
+  }
+  // a phone lying still may report only once: ask for a fresh reading now and then
+  function pokeGps(onFix) {
+    try {
+      navigator.geolocation.getCurrentPosition((p) => {
+        const last = fixes[fixes.length - 1];
+        if (last && Date.now() - last.at < 1500) return;
+        const f = { lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy, alt: p.coords.altitude, speed: p.coords.speed, heading: p.coords.heading, at: Date.now() };
+        fixes.push(f); if (fixes.length > 60) fixes.shift();
+        onFix && onFix(f);
+      }, () => {}, { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 });
+    } catch {}
+  }
+  function stopGps() { if (watch != null) { try { navigator.geolocation.clearWatch(watch); } catch {} } watch = null; }
+
+  function startLoc() {
+    if (!navigator.geolocation) { alert("This phone/browser cannot share its location."); return; }
+    ROUGH = false; fixes = []; best = null; locStart = Date.now();
+    $("loc-next").disabled = true; $("loc-rough").classList.add("hidden"); $("locerr").classList.add("hidden");
+    $("acc").textContent = "±– m"; $("coords").textContent = "Getting GPS…"; $("samples").textContent = ""; $("accbar").style.width = "0";
+    show("c-loc");
+    watchGps(() => paintLoc(), (e) => {
+      const m = e && e.code === 1 ? "Location is blocked for this page. Allow it: tap the lock / ⓘ next to the address, set Location to Allow, then reload. On iPhone also check Settings › Privacy › Location Services › Safari Websites."
+        : e && e.code === 3 ? "No GPS reading yet. Go outside or near a window." : "Your location could not be read. Turn on Location (GPS) on the phone.";
+      $("locerr").textContent = m; $("locerr").classList.remove("hidden");
+    });
+    clearInterval(locTimer);
+    let ticks = 0;
+    locTimer = setInterval(() => { if (++ticks % 3 === 0 && !$("c-loc").classList.contains("hidden")) pokeGps(); paintLoc(); }, 1000);
+  }
+  function paintLoc() {
+    const c = combined();
+    if (!c) return;
+    const max = INFO.max_acc, a = c.acc;
+    $("acc").textContent = "±" + Math.round(a) + " m";
+    const q = a <= 10 ? ["Excellent", "#10b981"] : a <= 25 ? ["Very good", "#10b981"] : a <= max ? ["Good", "#22c55e"] : a <= 100 ? ["Rough", "#f59e0b"] : ["Poor", "#ef4444"];
+    $("qual").textContent = q[0]; $("qual").style.background = q[1];
+    $("accbar").style.width = Math.max(5, Math.min(100, 100 - (Math.log10(Math.max(a, 3)) - 0.5) * 40)) + "%";
+    $("coords").textContent = c.lat.toFixed(6) + ", " + c.lon.toFixed(6) + "  ·  " + plusCode(c.lat, c.lon);
+    $("samples").textContent = `${c.samples} GPS reading${c.samples === 1 ? "" : "s"} combined · needed: ±${Math.round(max)} m or better`;
+    const ok = a <= max;
+    $("loc-next").disabled = !ok;
+    $("loc-next").textContent = ok ? "Next: face scan →" : `Waiting for ±${Math.round(max)} m…`;
+    if (!ok && INFO.allow_rough && Date.now() - locStart > 20000) { $("loc-rough").classList.remove("hidden"); $("loc-rough").textContent = `Continue with ±${Math.round(a)} m (marked rough)`; }
+    // good enough and settled: move on by itself
+    if (ok && Date.now() - locStart > 4000 && (c.samples >= 2 || Date.now() - locStart > 8000) && !$("c-loc").classList.contains("hidden") && a <= Math.min(max, 20)) goFace();
+  }
+  $("loc-next").onclick = () => goFace();
+  $("loc-rough").onclick = () => { ROUGH = true; goFace(); };
+  $("loc-cancel").onclick = () => { clearInterval(locTimer); stopGpsUnlessSharing(); main(); };
+
+  // ---- step 2: live face (frames go to AuraScan; nothing is stored on the phone)
+  let stream = null, faceLoop = null, busy = false;
+  const canvas = document.createElement("canvas");
+  async function goFace() {
+    clearInterval(locTimer);
+    show("c-face");
+    $("prompt").textContent = "Starting the camera…"; $("ring").className = "ring";
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user", width: { ideal: 720 }, height: { ideal: 960 } }, audio: false });
+    } catch (e) {
+      $("prompt").textContent = "Camera blocked. Allow the camera for this page, then try again."; return;
+    }
+    const v = $("video"); v.srcObject = stream; try { await v.play(); } catch {}
+    clearInterval(faceLoop);
+    faceLoop = setInterval(sendFrame, 380);
+  }
+  function stopFace() { clearInterval(faceLoop); faceLoop = null; if (stream) stream.getTracks().forEach((t) => t.stop()); stream = null; }
+  async function sendFrame() {
+    if (busy || !stream) return;
+    const v = $("video"); if (!v.videoWidth) return;
+    const g = gpsPayload();
+    const W = 480, H = Math.round(v.videoHeight * W / v.videoWidth);
+    canvas.width = W; canvas.height = H; canvas.getContext("2d").drawImage(v, 0, 0, W, H);
+    const image = canvas.toDataURL("image/jpeg", 0.82);
+    if (g) $("face-gps").textContent = `📍 ${g.lat.toFixed(6)}, ${g.lon.toFixed(6)} · ±${Math.round(g.acc)} m`;
+    busy = true;
+    let r;
+    try { r = await api("/api/checkin/frame", { t: T, image, mode: MODE, gps: g, rough: ROUGH }); }
+    catch (e) { busy = false; if (e.status === 429) return; $("prompt").textContent = e.message; $("ring").className = "ring bad"; if (e.status === 410 || e.status === 404 || e.status === 403) { stopFace(); fail(e.message); } return; }
+    busy = false;
+    const st = r.state;
+    $("prompt").textContent = r.prompt || "";
+    $("ring").className = "ring " + (st === "done" ? "ok" : ["challenge", "verifying"].includes(st) ? "warn" : ["spoof", "not_you", "offsite_blocked", "unavailable"].includes(st) ? "bad" : "");
+    if (st === "need_better_location") { stopFace(); startLoc(); return; }
+    if (st === "offsite_blocked" || st === "unavailable") { stopFace(); doneBad(r.prompt); return; }
+    if (st === "done") { stopFace(); done(r); }
+  }
+  $("face-cancel").onclick = () => { stopFace(); stopGpsUnlessSharing(); main(); };
+
+  // ---- result
+  let LAST = null;
+  function doneBad(msg) {
+    $("d-box").innerHTML = `<div class="badbox"><b>Not saved.</b><br>${esc(msg)}</div>`;
+    $("d-kv").innerHTML = ""; $("d-links").innerHTML = ""; $("d-shift").classList.add("hidden");
+    show("c-done"); stopGpsUnlessSharing();
+  }
+  function done(r) {
+    LAST = r;
+    const c = r.coords || {};
+    const off = r.on_site === false, fl = r.flags || [];
+    $("d-box").innerHTML = `<div class="${off ? "note" : "okbox"}"><div style="font-size:20px;font-weight:800">${r.kind === "out" ? "🏁" : r.kind === "visit" ? "📍" : "✅"} ${esc(r.message)}</div>
+      <div>${esc(r.time)} · ${esc(INFO.name)}</div>${off ? `<div style="margin-top:4px"><b>Off-site:</b> ${esc(fmtD(r.dist_m))} from ${esc(r.site)}${INFO.anywhere ? "" : ". Your organisation will see this."}</div>` : ""}</div>`;
+    $("d-kv").innerHTML = `<b>Coordinates</b><span class="mono" style="user-select:all;-webkit-user-select:all" title="Tap to select: pastes straight into Google Maps">${esc(c.maps || c.decimal || "")}</span>
+      <b>Accuracy</b><span>±${Math.round(c.acc || 0)} m${fl.includes("rough-gps") ? " (rough)" : ""}</span>
+      <b>Plus Code</b><span class="mono">${esc(c.plus_code || plusCode(c.lat, c.lon))}</span>
+      <b>Degrees</b><span class="mono">${esc(c.dms || dms(c.lat, c.lon))}</span>
+      ${r.site ? `<b>Nearest place</b><span>${esc(r.site)} · ${esc(fmtD(r.dist_m))}${r.on_site ? " · on site ✓" : ""}</span>` : ""}
+      <b>Face check</b><span>${esc(r.liveness || "live face")}</span>`;
+    $("d-links").innerHTML = c.google ? `<a href="${esc(c.google)}" target="_blank" rel="noopener">Open in Google Maps ↗</a><button id="d-copy" title="Paste it in the Google Maps search box">📋 Copy for Maps</button><button id="d-link" title="Paste it in WhatsApp or SMS: it opens the exact spot">🔗 Copy link</button>` : "";
+    const xyTxt = c.maps || c.decimal, W = window.AuraWhere;
+    const cp = $("d-copy"); if (cp) cp.onclick = () => { if (W) W.copy(xyTxt, cp); else try { navigator.clipboard.writeText(xyTxt); cp.textContent = "✓ Copied"; } catch { prompt("Copy:", xyTxt); } };
+    const cl = $("d-link"); if (cl) cl.onclick = () => { if (W) W.copy(c.google, cl); else try { navigator.clipboard.writeText(c.google); cl.textContent = "✓ Copied"; } catch { prompt("Copy:", c.google); } };
+    const offer = r.shift_offer && INFO.shift.enabled && !SH.sid;
+    $("d-shift").classList.toggle("hidden", !offer);
+    if (offer) {
+      $("sh-on").checked = false;
+      $("sh-help").textContent = `Your position is sent about every ${Math.round(r.shift.interval / 60) || 1} min while this page is open. It stops when you check out, tap Stop, or after ${r.shift.max_hours} h.`;
+    }
+    INFO.today = r.today || INFO.today;
+    if (r.shift_ended) endSharing("You checked out, so live location sharing stopped.");
+    show("c-done");
+    stopGpsUnlessSharing();
+  }
+  $("d-back").onclick = () => { if (SH.sid) showSharing(); else main(); };
+  $("sh-on").onchange = async (e) => {
+    if (!e.target.checked) return;
+    try {
+      const s = await api("/api/checkin/shift/start", { t: T, checkin_id: LAST.id });
+      startSharing(s.sid, s.interval, s.ends_at);
+      $("d-shift").classList.add("hidden");
+      showSharing();
+    } catch (err) { e.target.checked = false; alert(err.message); }
+  };
+
+  // ---- live location during the shift
+  const SH = { sid: null, interval: 60, ends: null, sent: null, n: 0, timer: null, lock: null, since: null };
+  const key = "aura_shift_" + T.slice(0, 12);
+  async function wake() { try { if ("wakeLock" in navigator && document.visibilityState === "visible" && SH.sid) SH.lock = await navigator.wakeLock.request("screen"); } catch {} }
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && SH.sid) { wake(); tickShare(true); } });
+  function startSharing(sid, interval, ends, since) {
+    SH.sid = sid; SH.interval = interval || 60; SH.ends = ends; SH.since = since || new Date().toISOString(); SH.n = 0;
+    try { localStorage.setItem(key, JSON.stringify({ sid, interval: SH.interval, ends, since: SH.since })); } catch {}
+    $("share").classList.remove("hidden");
+    fixes = [];
+    watchGps(() => tickShare(false));
+    wake();
+    clearInterval(SH.timer); SH.timer = setInterval(() => tickShare(false), 5000);
+    paintShare();
+  }
+  async function tickShare(force) {
+    if (!SH.sid) return;
+    const c = combined(); if (!c) return;
+    const moved = SH.sent ? dist(c, SH.sent) : 1e9;
+    const due = !SH.sent || force || Date.now() - SH.sent.at >= SH.interval * 1000 || (moved > 25 && Date.now() - SH.sent.at > 15000);
+    if (!due) { paintShare(); return; }
+    const sent = { ...c, at: Date.now() };
+    SH.sent = sent;
+    let bat = "";
+    try { if (navigator.getBattery) { const b = await navigator.getBattery(); bat = Math.round(b.level * 100) + "%" + (b.charging ? " charging" : ""); } } catch {}
+    try {
+      const r = await api("/api/checkin/shift/fix", { sid: SH.sid, lat: c.lat, lon: c.lon, acc: c.acc, alt: c.alt, speed: c.speed, heading: c.heading, battery: bat });
+      if (r.active === false) { endSharing("Live location sharing ended: " + (r.reason || "stopped") + "."); return; }
+      if (r.ok) SH.n++;
+      if (r.next_s) SH.interval = r.next_s;
+    } catch (e) { if (e.status === 404) endSharing("Live location sharing ended."); }
+    paintShare();
+  }
+  function dist(a, b) { const R = 6371000, p1 = a.lat * Math.PI / 180, p2 = b.lat * Math.PI / 180, dp = p2 - p1, dl = (b.lon - a.lon) * Math.PI / 180;
+    const h = Math.sin(dp / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) ** 2; return 2 * R * Math.asin(Math.sqrt(h)); }
+  function paintShare() {
+    const last = SH.sent ? new Date(SH.sent.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "…";
+    $("sh-txt").textContent = `with ${INFO.org} · last sent ${last}${SH.ends ? " · ends " + SH.ends.slice(11, 16) : ""}`;
+    const c = combined();
+    $("s-kv").innerHTML = `<b>Last sent</b><span>${esc(last)} · ${SH.n} update${SH.n === 1 ? "" : "s"}</span>
+      ${c ? `<b>Position</b><span class="mono">${c.lat.toFixed(6)}, ${c.lon.toFixed(6)} (±${Math.round(c.acc)} m)</span>` : ""}
+      <b>Every</b><span>${Math.round(SH.interval / 60) || 1} min, or when you move 25 m</span>
+      ${SH.ends ? `<b>Stops by itself</b><span>${esc(SH.ends.slice(11, 16))} (or when you check out)</span>` : ""}`;
+  }
+  function showSharing() { main(); $("c-sharing").classList.remove("hidden"); }
+  function endSharing(msg) {
+    clearInterval(SH.timer); SH.sid = null; SH.sent = null;
+    try { localStorage.removeItem(key); } catch {}
+    try { SH.lock && SH.lock.release(); } catch {}
+    $("share").classList.add("hidden"); $("c-sharing").classList.add("hidden");
+    stopGps();
+    if (msg) setTimeout(() => alert(msg), 50);
+  }
+  async function stopSharing() {
+    const sid = SH.sid; endSharing("");
+    try { await api("/api/checkin/shift/stop", { sid, t: T }); } catch {}
+  }
+  $("sh-stop").onclick = stopSharing; $("s-stop").onclick = stopSharing;
+  function stopGpsUnlessSharing() { if (!SH.sid) stopGps(); }
+  function resumeSharing() {
+    let saved = null; try { saved = JSON.parse(localStorage.getItem(key) || "null"); } catch {}
+    if (INFO.sharing && saved && saved.sid === INFO.sharing.sid) { startSharing(saved.sid, saved.interval, INFO.sharing.ends_at, saved.since); showSharing(); }
+    else if (saved) { try { localStorage.removeItem(key); } catch {} }
+  }
+
+  load();
+})();
+</script>
+</body>
+</html>
