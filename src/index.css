@@ -33,6 +33,12 @@ html.dark input, html.dark select, html.dark textarea { background-color: #1e293
 html.dark input::placeholder, html.dark textarea::placeholder { color: #64748b !important; }
 ::selection { background: #c7d2fe; }
 input, select, textarea, button { font-family: inherit; }
+/* Responsive safety net: never let media or form controls force horizontal
+   scrolling on small viewports, and keep flex children shrinkable. */
+img, video { max-width: 100%; }
+input, select, textarea { max-width: 100%; }
+body { overflow-x: clip; }
+html { -webkit-text-size-adjust: 100%; }
 .scrollbar-thin::-webkit-scrollbar { width: 5px; }
 .scrollbar-thin::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 99px; }
 @keyframes floatUp { 0% { transform: translateY(0) scale(1); opacity: 1; } 100% { transform: translateY(-140px) scale(1.4); opacity: 0; } }
