@@ -4,6 +4,8 @@ This repository combines **[LearnLive](https://github.com/xchristheofficial/Lear
 
 - **AuraScan console:** `/` — face recognition, people, attendance, access logs, reports, cameras, gates, roll call, and the other AuraScan tools.
 - **LearnLive:** `/learnlive/` — live classes, schedules, assignments, grades, profiles, face registration, and face-verified attendance.
+- **School Hub:** `/school-hub` — multi-school accounts, role-based school/teacher/student portals, timetables, assignments, results, announcements, assemblies, staff chats, meeting requests, and attendance.
+- **Teacher portal:** `/teacher`; **student portal:** `/student` (the same School Hub with role-based navigation).
 - **Combined health check:** `/healthz`.
 
 The two applications keep their own responsibilities and data stores. LearnLive remains the master of its Supabase user accounts; AuraScan can link a LearnLive person with `external_id = learnlive:<user id>`. This avoids merging or overwriting the two account databases.
@@ -32,6 +34,34 @@ SKIP_BUILD=1 npm run start:combined
 ```
 
 Set `PORT` to change the public port and `AURASCAN_PORT` to change AuraScan's internal port.
+
+## School Hub
+
+Open `/school-hub` to register a school and its first administrator, or sign in with the school slug and account supplied by that school. The portal provides separate navigation for school leadership, staff, and students while enforcing permissions on the server.
+
+The school hub includes:
+
+- school-scoped teacher, student, class, and position records; role changes revoke old sessions and portal access;
+- draft and published timetables, teacher/subject allocations, class-teacher changes, and update notifications;
+- assignment creation, student project/file submission, teacher marking, feedback, and returned results;
+- audience-targeted announcements and assemblies (whole school, staff, students, or one class), with assembly attendance;
+- purpose-based staff group chats and approved meeting/summons requests with caller identity and physical/online choices;
+- class attendance records and an audit log for administrators and the Head of Studies.
+
+Each school has its own `school_id` on school-hub records and its own login namespace. Do not disable the server-side school checks when adding a new portal. The original LearnLive Supabase account features still need their own Supabase configuration; School Hub does not replace that account database.
+
+**AuraScan sync (optional and per school):** School Hub attendance works without AuraScan sync. A school administrator can open **School Hub → AuraScan sync** and enable synchronization only for that school. Each school then has a separate data directory, by default `aurascan/data/school-instances/<school-id>-<slug>/`, containing its own `facerec.db`, faces, and snapshots. Synchronization creates non-biometric AuraScan person records and mirrors attendance; it does not copy or enroll face images. Disabling sync stops future writes but preserves the school's AuraScan history, and re-enabling reuses the same directory.
+
+Run a separate AuraScan process for each school that wants recognition and access control, with a different port and that school's directory as `AURASCAN_DATA`. For example, from the `aurascan` directory:
+
+```bash
+AURASCAN_DATA="$PWD/data/school-instances/<school-id>-<slug>" \
+  python -m app.serve --port 8001 --no-browser
+```
+
+Use a different port for every school and change the dedicated instance's AuraScan administrator password. Set `SCHOOL_HUB_AURASCAN_ROOT` before starting the combined server if you want to relocate the parent directory; the launcher passes that one value from `.env` to Python. Each school still receives a separate ID-and-slug subdirectory. Do not use the old global `SCHOOL_HUB_SYNC_AURASCAN=1` setting to write schools into one shared AuraScan organisation. School Hub's own control-plane records remain school-scoped; AuraScan person, attendance, face, and access-control data belongs to the selected school's instance. A running dedicated instance refreshes its people cache when School Hub changes that instance's database.
+
+**Online meetings:** accepted online requests create a participant-only WebRTC room at `/school-hub/online?room=...`. The browser uses camera/microphone only after permission and the server relays signaling, not media. Use HTTPS in production and configure a TURN server for reliable calls across public networks. Phone calls are not placed by this feature; they require a separate telephony provider.
 
 ## LearnLive account storage
 

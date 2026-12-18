@@ -244,6 +244,8 @@ def admin_only(user=Depends(current_user)):
 class FaceEngine:
     def __init__(self):
         self.lock = threading.Lock()
+        self._reload_lock = threading.RLock()
+        self._db_signature = None
         self.detector = cv2.FaceDetectorYN.create(
             str(MODELS / "face_detection_yunet_2023mar.onnx"), "", (320, 320), 0.8, 0.3, 5000
         )
@@ -253,7 +255,34 @@ class FaceEngine:
         self.people = {}
         self.reload()
 
+    def _database_signature(self):
+        """Detect writes made by another School Hub or AuraScan process."""
+        signature = []
+        for path in (DB_PATH, Path(str(DB_PATH) + "-wal")):
+            try:
+                stat = path.stat()
+                signature.append((stat.st_mtime_ns, stat.st_size))
+            except OSError:
+                signature.append(None)
+        return tuple(signature)
+
     def reload(self):
+        with self._reload_lock:
+            self._reload()
+
+    def reload_if_changed(self):
+        try:
+            if self._database_signature() == self._db_signature:
+                return
+            with self._reload_lock:
+                if self._database_signature() != self._db_signature:
+                    self._reload()
+        except (OSError, sqlite3.Error):
+            # Keep the last known-good people cache during a transient database lock.
+            # The next camera frame will retry the refresh.
+            return
+
+    def _reload(self):
         with db() as c:
             rows = c.execute(
                 "SELECT f.person_id, f.embedding FROM faces f JOIN people p ON p.id=f.person_id"
@@ -275,6 +304,7 @@ class FaceEngine:
         self._starts = np.flatnonzero(np.r_[True, pids[1:] != pids[:-1]]) if len(pids) else np.zeros(0, dtype=np.int64)
         self._uniq = pids[self._starts] if len(pids) else pids
         self.people = {p["id"]: dict(p) for p in people}
+        self._db_signature = self._database_signature()
 
     def detect(self, img):
         h, w = img.shape[:2]
@@ -771,6 +801,9 @@ def recognize(body: RecognizeIn, user=Depends(current_user)):
 def process_frame(img, camera: str, log: bool = True, source: str = "browser"):
     """Detect, recognise, run the liveness check and log one camera frame. Shared by the browser
     Live page, server-side CCTV/IP cameras and add-on modules."""
+    if engine is not None:
+        # School Hub sync can write to a dedicated instance from another process.
+        engine.reload_if_changed()
     class _B:  # keeps the original variable names below
         pass
     body = _B()
@@ -1072,6 +1105,8 @@ from app import plus_checkin as _plus_checkin  # noqa: E402,F401  (exact GPS of 
 from app import plus_aide as _plus_aide  # noqa: E402,F401  (Ask AuraScan: staff assistant, offline or with an optional AI, actions need Approve)
 # ---- AuraScan 3.8
 from app import plus_erase as _plus_erase  # noqa: E402,F401  (Delete data: people, kinds of data by date, leftovers, wipe; undo copy for 7 days)
+# Multi-school Learning Hub: isolated school accounts, roles, portals and learning workflows.
+from app import school_hub as _school_hub  # noqa: E402,F401
 
 
 @app.on_event("startup")
