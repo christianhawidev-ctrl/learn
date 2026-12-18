@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 from app import main as core
 from app.school_mpesa import DarajaClient, DarajaError, normalize_phone
@@ -35,6 +35,12 @@ router = APIRouter(prefix="/api/school-hub", tags=["School hub"])
 page_router = APIRouter()
 UPLOAD_DIR = core.DATA / "school-uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+try:
+    # Quarantine privacy: only the application user may list or read this
+    # directory (stored files are already sealed, directory names are random).
+    UPLOAD_DIR.chmod(0o700)
+except OSError:
+    pass
 MAX_UPLOAD = 8 * 1024 * 1024
 # Each school has a separate AuraScan data directory and SQLite database.  Sync is
 # enabled per school by its administrator; the old global shared-database switch is
@@ -190,7 +196,8 @@ def init_db():
                 student_id INTEGER NOT NULL, content TEXT DEFAULT '', file_name TEXT DEFAULT '',
                 file_path TEXT DEFAULT '', content_type TEXT DEFAULT '', file_size INTEGER DEFAULT 0,
                 status TEXT DEFAULT 'submitted', grade REAL, feedback TEXT DEFAULT '',
-                submitted_at TEXT, graded_at TEXT, graded_by INTEGER, late INTEGER DEFAULT 0);
+                submitted_at TEXT, graded_at TEXT, graded_by INTEGER, late INTEGER DEFAULT 0,
+                attachment_status TEXT DEFAULT '');
             CREATE TABLE IF NOT EXISTS sh_submission_grade_events(
                 id INTEGER PRIMARY KEY, submission_id INTEGER NOT NULL, school_id INTEGER NOT NULL,
                 old_grade REAL, new_grade REAL, old_feedback TEXT DEFAULT '', new_feedback TEXT DEFAULT '',
@@ -200,7 +207,8 @@ def init_db():
                 version INTEGER NOT NULL, content TEXT DEFAULT '', file_name TEXT DEFAULT '',
                 file_path TEXT DEFAULT '', content_type TEXT DEFAULT '', file_size INTEGER DEFAULT 0,
                 status TEXT DEFAULT 'submitted', grade REAL, feedback TEXT DEFAULT '', graded_at TEXT,
-                late INTEGER DEFAULT 0, submitted_at TEXT, created_at TEXT, UNIQUE(submission_id, version));
+                late INTEGER DEFAULT 0, submitted_at TEXT, created_at TEXT,
+                attachment_status TEXT DEFAULT '', UNIQUE(submission_id, version));
             CREATE TABLE IF NOT EXISTS sh_school_mpesa(
                 school_id INTEGER PRIMARY KEY, environment TEXT DEFAULT 'sandbox', shortcode TEXT DEFAULT '',
                 till_number TEXT DEFAULT '', account_reference TEXT DEFAULT 'School Fees', public_url TEXT DEFAULT '',
@@ -306,7 +314,7 @@ def init_db():
             CREATE TABLE IF NOT EXISTS sh_notifications(
                 id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
                 title TEXT NOT NULL, body TEXT DEFAULT '', link TEXT DEFAULT '',
-                created_at TEXT, read_at TEXT);
+                created_at TEXT, read_at TEXT, event_key TEXT);
             CREATE TABLE IF NOT EXISTS sh_aurascan_people(
                 user_id INTEGER PRIMARY KEY, person_id INTEGER NOT NULL, school_id INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS sh_audit(
@@ -316,6 +324,7 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_sh_sessions_user ON sh_sessions(user_id);
             CREATE INDEX IF NOT EXISTS idx_sh_entries_timetable ON sh_timetable_entries(timetable_id);
             CREATE INDEX IF NOT EXISTS idx_sh_notifications_user ON sh_notifications(user_id, read_at);
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_sh_notifications_event_key ON sh_notifications(event_key);
             """
         )
         # CREATE TABLE IF NOT EXISTS does not add columns to an existing school hub.
@@ -331,9 +340,20 @@ def init_db():
         submission_columns = {r[1] for r in c.execute("PRAGMA table_info(sh_submissions)")}
         if "late" not in submission_columns:
             c.execute("ALTER TABLE sh_submissions ADD COLUMN late INTEGER DEFAULT 0")
+        if "attachment_status" not in submission_columns:
+            c.execute("ALTER TABLE sh_submissions ADD COLUMN attachment_status TEXT DEFAULT ''")
         version_columns = {r[1] for r in c.execute("PRAGMA table_info(sh_submission_versions)")}
         if "late" not in version_columns:
             c.execute("ALTER TABLE sh_submission_versions ADD COLUMN late INTEGER DEFAULT 0")
+        if "attachment_status" not in version_columns:
+            c.execute("ALTER TABLE sh_submission_versions ADD COLUMN attachment_status TEXT DEFAULT ''")
+        # Durable notification idempotency: one row per (event, recipient).
+        # Legacy rows keep a NULL event_key and are unaffected by the unique
+        # index (SQLite treats NULLs as distinct).
+        notification_columns = {r[1] for r in c.execute("PRAGMA table_info(sh_notifications)")}
+        if "event_key" not in notification_columns:
+            c.execute("ALTER TABLE sh_notifications ADD COLUMN event_key TEXT")
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_sh_notifications_event_key ON sh_notifications(event_key)")
 
 
 def _hash_token(token: str) -> str:
@@ -598,12 +618,27 @@ def _audit(c, user: dict, action: str, detail: str = ""):
     )
 
 
-def _notify(c, school_id: int, user_ids, title: str, body: str = "", link: str = ""):
+def _notify(c, school_id: int, user_ids, title: str, body: str = "", link: str = "", event_key: str = ""):
+    """Insert teacher/student notifications on the caller's connection.
+
+    When event_key is provided the row is written with INSERT OR IGNORE under
+    the unique ux_sh_notifications_event_key index (one row per event and
+    recipient), so a repeated or concurrent delivery of the same event can
+    never create a duplicate.  Because this uses the caller's connection, the
+    caller's transaction commits the notification together with the state
+    change that triggered it — a failure rolls both back.
+    """
     for uid in dict.fromkeys(int(x) for x in user_ids if x):
-        c.execute(
-            "INSERT INTO sh_notifications(school_id,user_id,title,body,link,created_at) VALUES(?,?,?,?,?,?)",
-            (school_id, uid, title[:160], (body or "")[:500], link[:300], core.now_iso()),
-        )
+        if event_key:
+            c.execute(
+                "INSERT OR IGNORE INTO sh_notifications(school_id,user_id,title,body,link,created_at,event_key) VALUES(?,?,?,?,?,?,?)",
+                (school_id, uid, title[:160], (body or "")[:500], link[:300], core.now_iso(), f"{event_key}:{uid}"),
+            )
+        else:
+            c.execute(
+                "INSERT INTO sh_notifications(school_id,user_id,title,body,link,created_at) VALUES(?,?,?,?,?,?)",
+                (school_id, uid, title[:160], (body or "")[:500], link[:300], core.now_iso()),
+            )
 
 
 def _is_leadership(user: dict) -> bool:
@@ -1191,6 +1226,36 @@ def _submission_access(c, user: dict, submission_id: int):
     return row
 
 
+def _attachment_status_of(row) -> str:
+    try:
+        return str(row["attachment_status"] or "")
+    except (KeyError, IndexError):
+        return ""
+
+
+def _gate_attachment_download(c, user: dict, base_row, attachment_status: str) -> None:
+    """Strict quarantine rules for attachment BYTES (metadata stays visible).
+
+    '' (legacy rows) and APPROVED keep the historical _submission_access
+    behaviour.  PENDING_REVIEW files are owner-and-reviewer only: linked
+    parents, other students and teachers without grading authority get 403.
+    REJECTED and SUPERSEDED files are never downloadable — 404 for everyone.
+    """
+    if attachment_status in ("REJECTED", "SUPERSEDED"):
+        raise HTTPException(404, "File not found")
+    if attachment_status != "PENDING_REVIEW":
+        return
+    if user["role"] == "student":
+        if base_row["student_id"] != user["id"]:
+            raise HTTPException(403, "This file is awaiting review")
+        return
+    if user["role"] in PARENT_ROLES:
+        raise HTTPException(403, "This file is awaiting review")
+    if _can_manage_grading(c, user, base_row["class_id"]) or _can_manage_all(user):
+        return
+    raise HTTPException(403, "This file is awaiting review")
+
+
 def _submission_file_response(submission):
     if not submission["file_path"]:
         raise HTTPException(404, "No file attached")
@@ -1204,8 +1269,23 @@ def _submission_file_response(submission):
                      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                      "application/vnd.openxmlformats-officedocument.presentationml.presentation"}
     media_type = submission["content_type"] if submission["content_type"] in allowed_types else "application/octet-stream"
+    headers = {"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"}
+    if _attachment_status_of(submission):
+        # New-style attachments are stored sealed (LLv1).  Decrypt in memory
+        # only — after the caller's authorization gate — and never write the
+        # plaintext to disk or a temporary directory.
+        from app import learn_live_core as ll
+        try:
+            data = ll.open_secret(path.read_bytes())
+        except Exception:
+            raise HTTPException(404, "File not found")
+        filename = str(submission["file_name"] or path.name)
+        safe_name = filename.replace('"', "").replace("\r", "").replace("\n", "")
+        if safe_name:
+            headers["Content-Disposition"] = f'attachment; filename="{safe_name}"'
+        return Response(content=data, media_type=media_type, headers=headers)
     return FileResponse(path, filename=submission["file_name"] or path.name, media_type=media_type,
-                        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"})
+                        headers=headers)
 
 
 def _webrtc_ice_servers() -> list[dict]:
@@ -2624,14 +2704,21 @@ def create_submission(payload: dict = Body(...), user=Depends(school_user)):
                     raw = base64.b64decode(file_b64, validate=True)
                 except Exception:
                     raise HTTPException(400, "The uploaded file could not be read")
-                content_type = _safe_upload(raw, ext, str(payload.get("content_type") or ""))
+                if not raw or len(raw) > MAX_UPLOAD:
+                    raise HTTPException(400 if not raw else 413, "Files must be between 1 byte and 8 MB")
+                from app import learn_live_core as ll  # lazy: learn_live_core imports this module
                 size = len(raw)
-                stored = f"{user['school_id']}-{secrets.token_hex(16)}{ext}"
+                # Encrypt-before-validation: the sealed bytes are the only thing
+                # that ever touches disk (quarantine landing), then validation
+                # runs on the in-memory copy.  A file that fails validation is
+                # deleted by the outer cleanup below; plaintext is never written.
+                stored = f"{user['school_id']}-{secrets.token_hex(16)}{ext}.enc"
                 path = UPLOAD_DIR / stored
                 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(fd, "wb") as handle:
-                    handle.write(raw)
+                    handle.write(ll.seal(raw))
                 new_file = path
+                content_type = _safe_upload(raw, ext, str(payload.get("content_type") or ""))
             if old:
                 # The latest version already represents the previous submitted
                 # state.  Refresh its grade snapshot (if needed), rather than
@@ -2642,54 +2729,80 @@ def create_submission(payload: dict = Body(...), user=Depends(school_user)):
                 ).fetchone()
                 if not latest:
                     c.execute(
-                        """INSERT INTO sh_submission_versions(submission_id,school_id,version,content,file_name,file_path,content_type,file_size,status,grade,feedback,graded_at,late,submitted_at,created_at)
-                           VALUES(?,?,1,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                        (old["id"], user["school_id"], old["content"], old["file_name"], old["file_path"], old["content_type"], old["file_size"], old["status"], old["grade"], old["feedback"], old["graded_at"], old["late"], old["submitted_at"], core.now_iso()),
+                        """INSERT INTO sh_submission_versions(submission_id,school_id,version,content,file_name,file_path,content_type,file_size,status,grade,feedback,graded_at,late,submitted_at,created_at,attachment_status)
+                           VALUES(?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (old["id"], user["school_id"], old["content"], old["file_name"], old["file_path"], old["content_type"], old["file_size"], old["status"], old["grade"], old["feedback"], old["graded_at"], old["late"], old["submitted_at"], core.now_iso(), _attachment_status_of(old)),
                     )
                 else:
                     c.execute(
-                        """UPDATE sh_submission_versions SET content=?,file_name=?,file_path=?,content_type=?,file_size=?,status=?,grade=?,feedback=?,graded_at=?,late=?,submitted_at=?
+                        """UPDATE sh_submission_versions SET content=?,file_name=?,file_path=?,content_type=?,file_size=?,status=?,grade=?,feedback=?,graded_at=?,late=?,submitted_at=?,attachment_status=?
                            WHERE id=?""",
-                        (old["content"], old["file_name"], old["file_path"], old["content_type"], old["file_size"], old["status"], old["grade"], old["feedback"], old["graded_at"], old["late"], old["submitted_at"], latest["id"]),
+                        (old["content"], old["file_name"], old["file_path"], old["content_type"], old["file_size"], old["status"], old["grade"], old["feedback"], old["graded_at"], old["late"], old["submitted_at"], _attachment_status_of(old), latest["id"]),
                     )
                 if file_b64 or payload.get("remove_file"):
+                    # A still-pending file that is replaced or removed is
+                    # superseded: purge its sealed bytes and mark every version
+                    # that references it SUPERSEDED (never downloadable again).
+                    # Approved/legacy files are kept so version history stays
+                    # downloadable exactly as before.
+                    if _attachment_status_of(old) == "PENDING_REVIEW" and old["file_path"]:
+                        stale = (UPLOAD_DIR / Path(old["file_path"]).name).resolve()
+                        if UPLOAD_DIR.resolve() in stale.parents and stale.is_file():
+                            try:
+                                stale.unlink()
+                            except OSError:
+                                pass
+                        c.execute(
+                            """UPDATE sh_submission_versions SET attachment_status='SUPERSEDED'
+                               WHERE submission_id=? AND school_id=? AND attachment_status='PENDING_REVIEW'""",
+                            (old["id"], user["school_id"]),
+                        )
                     stored, content_type = (stored, content_type) if file_b64 else ("", "")
                     size = size if file_b64 else 0
+                    new_attachment_status = "PENDING_REVIEW" if file_b64 else ""
                 else:
                     stored, content_type, size = old["file_path"], old["content_type"], old["file_size"]
+                    new_attachment_status = _attachment_status_of(old)
                 now = core.now_iso()
                 late = 1 if _submission_is_late(a, now) else 0
                 status = "late_submitted" if late else "submitted"
                 c.execute(
-                    """UPDATE sh_submissions SET content=?,file_name=?,file_path=?,content_type=?,file_size=?,status=?,late=?,
+                    """UPDATE sh_submissions SET content=?,file_name=?,file_path=?,content_type=?,file_size=?,status=?,late=?,attachment_status=?,
                        grade=NULL,feedback='',submitted_at=?,graded_at=NULL,graded_by=NULL WHERE id=? AND school_id=?""",
-                    (content[:10000], file_name[:180] if file_b64 or payload.get("remove_file") else old["file_name"], stored, content_type, size, status, late, now, old["id"], user["school_id"]),
+                    (content[:10000], file_name[:180] if file_b64 or payload.get("remove_file") else old["file_name"], stored, content_type, size, status, late, new_attachment_status, now, old["id"], user["school_id"]),
                 )
                 sid = old["id"]
             else:
                 now = core.now_iso()
                 late = 1 if _submission_is_late(a, now) else 0
                 status = "late_submitted" if late else "submitted"
+                new_attachment_status = "PENDING_REVIEW" if file_b64 else ""
                 sid = c.execute(
-                    """INSERT INTO sh_submissions(school_id,assignment_id,student_id,content,file_name,file_path,content_type,file_size,status,late,submitted_at)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-                    (user["school_id"], aid, user["id"], content[:10000], file_name if file_b64 else "", stored, content_type, size, status, late, now),
+                    """INSERT INTO sh_submissions(school_id,assignment_id,student_id,content,file_name,file_path,content_type,file_size,status,late,submitted_at,attachment_status)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (user["school_id"], aid, user["id"], content[:10000], file_name if file_b64 else "", stored, content_type, size, status, late, now, new_attachment_status),
                 ).lastrowid
             current = c.execute("SELECT * FROM sh_submissions WHERE id=?", (sid,)).fetchone()
             version = c.execute("SELECT COALESCE(MAX(version),0)+1 FROM sh_submission_versions WHERE submission_id=?", (sid,)).fetchone()[0]
             c.execute(
-                """INSERT INTO sh_submission_versions(submission_id,school_id,version,content,file_name,file_path,content_type,file_size,status,grade,feedback,graded_at,late,submitted_at,created_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (sid, user["school_id"], version, current["content"], current["file_name"], current["file_path"], current["content_type"], current["file_size"], current["status"], current["grade"], current["feedback"], current["graded_at"], current["late"], current["submitted_at"], core.now_iso()),
+                """INSERT INTO sh_submission_versions(submission_id,school_id,version,content,file_name,file_path,content_type,file_size,status,grade,feedback,graded_at,late,submitted_at,created_at,attachment_status)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (sid, user["school_id"], version, current["content"], current["file_name"], current["file_path"], current["content_type"], current["file_size"], current["status"], current["grade"], current["feedback"], current["graded_at"], current["late"], current["submitted_at"], core.now_iso(), _attachment_status_of(current)),
             )
             teachers = {int(r[0]) for r in c.execute(
                 """SELECT teacher_id FROM sh_teacher_assignments WHERE school_id=? AND class_id=? AND active=1
                    UNION SELECT class_teacher_id FROM sh_classes WHERE school_id=? AND id=? AND class_teacher_id IS NOT NULL""",
                 (user["school_id"], a["class_id"], user["school_id"], a["class_id"]),
             )}
-            _notify(c, user["school_id"], teachers, "New submission: " + a["title"], user["full_name"] + (" (late)" if late else ""), "/teacher")
+            if new_attachment_status != "PENDING_REVIEW":
+                # Text-only (or file-unchanged) submit events notify immediately
+                # exactly as before, now keyed for idempotency.  A submit event
+                # that carries a NEW pending attachment defers its teacher
+                # notification: the review endpoint sends it exactly once when
+                # (and only when) the attachment is approved.
+                _notify(c, user["school_id"], teachers, "New submission: " + a["title"], user["full_name"] + (" (late)" if late else ""), "/teacher", event_key=f"sh-submission:{sid}:v{version}:submitted")
             _audit(c, user, "Submitted assignment", f"assignment #{aid}, submission #{sid}, late={late}")
-        return {"ok": True, "id": sid, "late": bool(late)}
+        return {"ok": True, "id": sid, "late": bool(late), "attachment_status": new_attachment_status}
     except Exception:
         if new_file:
             try: new_file.unlink()
@@ -2754,10 +2867,85 @@ def grade_submission(sid: int, payload: dict = Body(...), user=Depends(school_us
     return {"ok": True, "grade": grade}
 
 
+@router.post("/submissions/{sid}/attachment/review")
+def review_submission_attachment(sid: int, payload: dict = Body(default={}), user=Depends(school_user)):
+    """Approve or reject a pending submission attachment (strict quarantine).
+
+    The guarded status UPDATE and the deferred notification share ONE
+    transaction: the rowcount guard decides who wins a race, the UNIQUE
+    event_key index is the second duplicate guard, and any failure (including a
+    failed notification) rolls both back so the approval stays retryable.
+    """
+    decision = str(payload.get("decision") or "").lower()
+    reason = str(payload.get("reason") or "").strip()
+    if decision not in {"approve", "reject"}:
+        raise HTTPException(400, "Choose approve or reject")
+    if decision == "reject" and not reason:
+        raise HTTPException(400, "A reason is required when rejecting a file")
+    if user["role"] == "student" or user["role"] in PARENT_ROLES:
+        raise HTTPException(403, "You cannot review attachments")
+    with core.db() as c:
+        s = _submission_access(c, user, sid)
+        if not _can_manage_grading(c, user, s["class_id"]) and not _can_manage_all(user):
+            raise HTTPException(403, "You cannot review attachments")
+        if _attachment_status_of(s) != "PENDING_REVIEW":
+            raise HTTPException(409, "This attachment is not awaiting review")
+        version = c.execute(
+            "SELECT COALESCE(MAX(version),0) AS v FROM sh_submission_versions WHERE submission_id=? AND school_id=?",
+            (sid, user["school_id"]),
+        ).fetchone()["v"]
+        event_base = f"sh-submission:{sid}:v{version}"
+        if decision == "approve":
+            updated = c.execute(
+                "UPDATE sh_submissions SET attachment_status='APPROVED' WHERE id=? AND school_id=? AND attachment_status='PENDING_REVIEW'",
+                (sid, user["school_id"]),
+            )
+            if updated.rowcount != 1:
+                raise HTTPException(409, "This attachment is not awaiting review")
+            c.execute(
+                """UPDATE sh_submission_versions SET attachment_status='APPROVED'
+                   WHERE submission_id=? AND school_id=? AND attachment_status='PENDING_REVIEW'""",
+                (sid, user["school_id"]),
+            )
+            teachers = {int(r[0]) for r in c.execute(
+                """SELECT teacher_id FROM sh_teacher_assignments WHERE school_id=? AND class_id=? AND active=1
+                   UNION SELECT class_teacher_id FROM sh_classes WHERE school_id=? AND id=? AND class_teacher_id IS NOT NULL""",
+                (user["school_id"], s["class_id"], user["school_id"], s["class_id"]),
+            )}
+            _notify(c, user["school_id"], teachers, "New submission: " + str(s["title"]),
+                    user["full_name"] + " approved the attached file", "/teacher",
+                    event_key=f"{event_base}:approved")
+            _audit(c, user, "Approved submission attachment", f"submission #{sid} version {version}")
+            status = "APPROVED"
+        else:
+            updated = c.execute(
+                "UPDATE sh_submissions SET attachment_status='REJECTED' WHERE id=? AND school_id=? AND attachment_status='PENDING_REVIEW'",
+                (sid, user["school_id"]),
+            )
+            if updated.rowcount != 1:
+                raise HTTPException(409, "This attachment is not awaiting review")
+            c.execute(
+                """UPDATE sh_submission_versions SET attachment_status='REJECTED'
+                   WHERE submission_id=? AND school_id=? AND attachment_status='PENDING_REVIEW'""",
+                (sid, user["school_id"]),
+            )
+            # The deferred teacher notification is cancelled: it only ever
+            # exists if the approve branch inserts it, and a rejection never
+            # reaches that branch.
+            _notify(c, user["school_id"], [s["student_id"]], "Submission file rejected",
+                    str(s["title"]) + " — " + reason[:400], "/student",
+                    event_key=f"{event_base}:rejected")
+            _audit(c, user, "Rejected submission attachment", f"submission #{sid} version {version}: {reason[:200]}")
+            status = "REJECTED"
+    return {"ok": True, "attachment_status": status}
+
+
 @router.get("/submissions/{sid}/file")
 def submission_file(sid: int, user=Depends(school_user)):
     with core.db() as c:
-        return _submission_file_response(_submission_access(c, user, sid))
+        row = _submission_access(c, user, sid)
+        _gate_attachment_download(c, user, row, _attachment_status_of(row))
+        return _submission_file_response(row)
 
 
 @router.get("/submissions/{sid}/versions")
@@ -2780,13 +2968,14 @@ def submission_versions(sid: int, user=Depends(school_user)):
 @router.get("/submissions/{sid}/versions/{version}/file")
 def submission_version_file(sid: int, version: int, user=Depends(school_user)):
     with core.db() as c:
-        _submission_access(c, user, sid)
+        base = _submission_access(c, user, sid)
         row = c.execute(
             """SELECT * FROM sh_submission_versions WHERE submission_id=? AND school_id=? AND version=?""",
             (sid, user["school_id"], version),
         ).fetchone()
         if not row:
             raise HTTPException(404, "Submission version not found")
+        _gate_attachment_download(c, user, base, _attachment_status_of(row))
         return _submission_file_response(row)
 
 

@@ -43,6 +43,14 @@ function statusBadge(status) {
   const map = {present:['Present','green'],joined:['Joined','green'],accepted:['Accepted','green'],graded:['Graded','green'],active:['Active','green'],pending:['Pending','amber'],late:['Late','amber'],invited:['Invited','blue'],submitted:['Submitted','blue'],draft:['Draft','blue'],published:['Published','green'],unpublished:['Unpublished',''],archived:['Archived',''],absent:['Absent','red'],declined:['Declined','red'],inactive:['Inactive','red'],late_submitted:['Late submission','amber'],reconciliation_required:['Reconciliation required','amber'],paid:['Paid','green'],partial:['Partially paid','amber'],requested:['Requested','blue'],issued:['Issued','blue']};
   const x = map[status] || [status, '']; return badge(x[0], x[1]);
 }
+function attachmentBadge(status) {
+  if (!status) return '';
+  const map = {PENDING_REVIEW:['File awaiting review','amber'],APPROVED:['File approved','green'],REJECTED:['File rejected','red'],SUPERSEDED:['File replaced','']};
+  const x = map[status] || [status.replaceAll('_',' '), '']; return badge(x[0], x[1]);
+}
+// Downloadable only when the server would actually serve the bytes:
+// legacy ('') and APPROVED files yes; pending/rejected/superseded are gated.
+function fileDownloadable(s) { return !!s.has_file && (!s.attachment_status || s.attachment_status === 'APPROVED'); }
 function empty(text) { return `<div class="empty">${esc(text)}</div>`; }
 function pageHead(title, subtitle, actions = '') { return `<div class="page-head"><div><h1>${esc(title)}</h1><p>${esc(subtitle)}</p></div><div class="page-actions">${actions}</div></div>`; }
 function stat(label, value, sub = '') { return `<div class="stat"><span class="label">${esc(label)}</span><span class="value">${esc(value)}</span>${sub ? `<span class="sub">${esc(sub)}</span>` : ''}</div>`; }
@@ -282,11 +290,11 @@ function renderAssignmentDetail() {
   let html = `<button class="btn small back-button" data-action="back-assignments">← Back to assignments</button>` + pageHead(a.title,`${a.class_name} · ${a.subject} · ${a.max_points} points`,d.permissions.manage_classes ? `<button class="btn" data-action="new-assignment">+ New assignment</button>` : '');
   html += `<section class="card"><h2>Assignment</h2><p>${esc(a.description || 'No description')}</p><div class="meta muted">Due ${fmt(a.due_date)} · Sent by ${esc(a.teacher_name)}</div></section>`;
   if (d.me.role === 'student') {
-    html += `<section class="card" style="margin-top:16px"><h2>Your submission</h2>${own ? `<p>${esc(own.content || 'Attached project')}</p><div class="meta">${statusBadge(own.status)} ${own.grade !== null ? `<b>Grade: ${own.grade} / ${own.max_points}</b>` : ''}</div>${own.feedback ? `<p class="notice">Feedback: ${esc(own.feedback)}</p>` : ''}${own.has_file ? `<button class="btn small" data-action="download-file" data-id="${own.id}">Download attached file</button>` : ''}<div class="form-actions"><button class="btn primary" data-action="submit-work" data-id="${a.id}">${own ? 'Resubmit work' : 'Submit work'}</button></div>` : `<p class="muted">You have not submitted this assignment yet.</p><button class="btn primary" data-action="submit-work" data-id="${a.id}">Submit work</button>`}</section>`;
+    html += `<section class="card" style="margin-top:16px"><h2>Your submission</h2>${own ? `<p>${esc(own.content || 'Attached project')}</p><div class="meta">${statusBadge(own.status)} ${attachmentBadge(own.attachment_status)} ${own.grade !== null ? `<b>Grade: ${own.grade} / ${own.max_points}</b>` : ''}</div>${own.feedback ? `<p class="notice">Feedback: ${esc(own.feedback)}</p>` : ''}${own.has_file && own.attachment_status !== 'REJECTED' && own.attachment_status !== 'SUPERSEDED' ? `<button class="btn small" data-action="download-file" data-id="${own.id}">Download attached file</button>` : ''}<div class="form-actions"><button class="btn primary" data-action="submit-work" data-id="${a.id}">${own ? 'Resubmit work' : 'Submit work'}</button></div>` : `<p class="muted">You have not submitted this assignment yet.</p><button class="btn primary" data-action="submit-work" data-id="${a.id}">Submit work</button>`}</section>`;
   } else if (['parent','guardian'].includes(d.me.role)) {
-    html += `<section class="card" style="margin-top:16px"><h2>Linked children’s submissions (${subs.length})</h2>${subs.length ? `<div class="list">${subs.map(s => `<div class="list-item"><div class="meta"><b>${esc(s.student_name)}</b>${statusBadge(s.status)}<span>${fmt(s.submitted_at,true)}</span></div><p style="margin-top:8px">${esc(s.content || 'Attached project')}</p>${s.has_file ? `<button class="btn small" data-action="download-file" data-id="${s.id}">Download file</button>` : ''}${s.grade !== null ? `<p class="notice success"><b>${s.grade} / ${s.max_points}</b> · ${esc(s.feedback || 'No feedback')}</p>` : ''}</div>`).join('')}</div>` : empty('No linked-child submissions yet.')}</section>`;
+    html += `<section class="card" style="margin-top:16px"><h2>Linked children’s submissions (${subs.length})</h2>${subs.length ? `<div class="list">${subs.map(s => `<div class="list-item"><div class="meta"><b>${esc(s.student_name)}</b>${statusBadge(s.status)} ${attachmentBadge(s.attachment_status)}<span>${fmt(s.submitted_at,true)}</span></div><p style="margin-top:8px">${esc(s.content || 'Attached project')}</p>${fileDownloadable(s) ? `<button class="btn small" data-action="download-file" data-id="${s.id}">Download file</button>` : ''}${s.grade !== null ? `<p class="notice success"><b>${s.grade} / ${s.max_points}</b> · ${esc(s.feedback || 'No feedback')}</p>` : ''}</div>`).join('')}</div>` : empty('No linked-child submissions yet.')}</section>`;
   } else {
-    html += `<section class="card" style="margin-top:16px"><h2>Submissions (${subs.length})</h2>${subs.length ? `<div class="list">${subs.map(s => `<div class="list-item"><div class="meta"><b>${esc(s.student_name)}</b>${statusBadge(s.status)}<span>${fmt(s.submitted_at,true)}</span></div><p style="margin-top:8px">${esc(s.content || 'Attached project')}</p>${s.has_file ? `<button class="btn small" data-action="download-file" data-id="${s.id}">Download file</button>` : ''}${s.grade !== null ? `<p class="notice success"><b>${s.grade} / ${s.max_points}</b> · ${esc(s.feedback || 'No feedback')}</p>` : `<div class="form-actions"><button class="btn small primary" data-action="grade-submission" data-id="${s.id}">Mark & return result</button></div>`}</div>`).join('')}</div>` : empty('No students have submitted yet.')}</section>`;
+    html += `<section class="card" style="margin-top:16px"><h2>Submissions (${subs.length})</h2>${subs.length ? `<div class="list">${subs.map(s => `<div class="list-item"><div class="meta"><b>${esc(s.student_name)}</b>${statusBadge(s.status)} ${attachmentBadge(s.attachment_status)}<span>${fmt(s.submitted_at,true)}</span></div><p style="margin-top:8px">${esc(s.content || 'Attached project')}</p>${s.has_file && s.attachment_status !== 'REJECTED' && s.attachment_status !== 'SUPERSEDED' ? `<button class="btn small" data-action="download-file" data-id="${s.id}">Download file</button>` : ''}${s.grade !== null ? `<p class="notice success"><b>${s.grade} / ${s.max_points}</b> · ${esc(s.feedback || 'No feedback')}</p>` : `<div class="form-actions"><button class="btn small primary" data-action="grade-submission" data-id="${s.id}">Mark & return result</button></div>`}${s.attachment_status === 'PENDING_REVIEW' ? `<div class="form-actions"><button class="btn small primary" data-action="approve-attachment" data-id="${s.id}">Approve file</button><button class="btn small danger" data-action="reject-attachment" data-id="${s.id}">Reject file</button></div>` : ''}</div>`).join('')}</div>` : empty('No students have submitted yet.')}</section>`;
   }
   return html;
 }
@@ -665,6 +673,19 @@ async function handleAction(action, data) {
   if (action === 'submit-work') { const a = d.assignments.find(x => x.id === Number(data.id)); if (a) openSubmissionForm(a); return; }
   if (action === 'grade-submission') { const s = d.submissions.find(x => x.id === Number(data.id)); if (s) openGradeForm(s); return; }
   if (action === 'download-file') return downloadFile(Number(data.id));
+  if (action === 'approve-attachment') {
+    await api(`/submissions/${Number(data.id)}/attachment/review`, {method:'POST', body:{decision:'approve'}});
+    toast('File approved. The student and teachers have been notified.', 'success'); await load(); return;
+  }
+  if (action === 'reject-attachment') {
+    openForm('Reject attached file', [
+      {name:'reason', label:'Reason for rejecting this file (the student sees it)', type:'textarea', required:true},
+    ], async values => {
+      await api(`/submissions/${Number(data.id)}/attachment/review`, {method:'POST', body:{decision:'reject', reason:values.reason}});
+      return {message:'File rejected. The student has been notified.'};
+    });
+    return;
+  }
   if (action === 'new-announcement') return openAnnouncementForm();
   if (action === 'delete-announcement') { if (confirm('Delete this announcement?')) { await api(`/announcements/${data.id}`,{method:'DELETE'}); await load(); } return; }
   if (action === 'new-assembly') return openAssemblyForm();

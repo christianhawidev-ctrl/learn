@@ -122,7 +122,9 @@ with TestClient(core.app) as client:
     req('GET',f'/api/school-hub/submissions/{sid}/versions/1/file',ast1,expected=404)
     req('GET',f'/api/school-hub/submissions/{sid}/versions/2/file',ast1,expected=200)
     req('GET',f'/api/school-hub/submissions/{sid}/versions/2/file',ast2,expected=403)
-    req('GET',f'/api/school-hub/submissions/{sid}/file',ap1,expected=200)
+    # Strict quarantine policy: this new attachment is PENDING_REVIEW, so the
+    # linked parent may NOT download it until a reviewer approves it.
+    req('GET',f'/api/school-hub/submissions/{sid}/file',ap1,expected=403)
     req('GET',f'/api/school-hub/submissions/{sid}/file',ap2,expected=403)
     js('PUT',f'/api/school-hub/submissions/{sid}',at,json={'grade':80,'feedback':'good','reason':'first review'})
     js('PUT',f'/api/school-hub/submissions/{sid}',tokens['customgrades'],json={'grade':85,'feedback':'reviewed','reason':'second review'})
@@ -136,6 +138,163 @@ with TestClient(core.app) as client:
     assert js('POST','/api/school-hub/submissions',ast1,json={'assignment_id':future['id'],'content':'future'})['late'] is False
     req('PUT',f'/api/school-hub/assignments/{future["id"]}',at,expected=400,json={'due_date':'not-a-date'})
     req('PUT',f'/api/school-hub/assignments/{future["id"]}',at,expected=400,json={'max_points':-2})
+    # ---- Submission attachment quarantine -----------------------------------
+    # Encryption at rest, strict owner/reviewer access, deferred idempotent
+    # teacher notifications, rejection, purge/supersede, legacy compatibility,
+    # and quarantine storage privacy.
+    def notif_count(title):
+        with core.db() as c:
+            return c.execute("SELECT COUNT(*) AS n FROM sh_notifications WHERE title=?", (title,)).fetchone()["n"]
+    def sub_row(sid):
+        with core.db() as c:
+            return dict(c.execute("SELECT * FROM sh_submissions WHERE id=?", (sid,)).fetchone())
+    qa=js('POST','/api/school-hub/assignments',at,json={'class_id':ca,'title':'Quarantine approval cycle','due_date':'2999-06-01','max_points':50})['id']
+    secret_payload=b'QUARANTINE-SECRET-PAYLOAD-001'
+    qsub=js('POST','/api/school-hub/submissions',ast1,json={'assignment_id':qa,'content':'file attached','file_name':'secret.txt','file_base64':base64.b64encode(secret_payload).decode(),'content_type':'text/plain'})
+    qsid=qsub['id']
+    assert qsub.get('attachment_status')=='PENDING_REVIEW', qsub
+    # A pending attachment defers the teacher notification entirely.
+    assert notif_count('New submission: Quarantine approval cycle')==0
+    qv=js('GET',f'/api/school-hub/submissions/{qsid}/versions',ast1)
+    assert qv[-1]['attachment_status']=='PENDING_REVIEW', qv[-1]
+    dumped=json.dumps(qv)
+    assert 'file_path' not in dumped and 'school-uploads' not in dumped and '/home/' not in dumped, dumped[:400]
+    # Strict pending access: owner/reviewers only; parents, other students and
+    # other schools are refused; grading still works while pending.
+    req('GET',f'/api/school-hub/submissions/{qsid}/file',ast1,expected=200)
+    req('GET',f'/api/school-hub/submissions/{qsid}/file',ast2,expected=403)
+    req('GET',f'/api/school-hub/submissions/{qsid}/file',ap1,expected=403)
+    req('GET',f'/api/school-hub/submissions/{qsid}/file',b,expected=404)
+    req('GET',f'/api/school-hub/submissions/{qsid}/file',at,expected=200)
+    req('GET',f'/api/school-hub/submissions/{qsid}/file',a,expected=200)
+    req('POST',f'/api/school-hub/submissions/{qsid}/attachment/review',b,expected=404,json={'decision':'approve'})
+    req('POST',f'/api/school-hub/submissions/{qsid}/attachment/review',ast1,expected=403,json={'decision':'approve'})
+    req('POST',f'/api/school-hub/submissions/{qsid}/attachment/review',ap1,expected=403,json={'decision':'approve'})
+    js('PUT',f'/api/school-hub/submissions/{qsid}',at,json={'grade':40,'feedback':'pending review is fine','reason':'grading while pending'})
+    # Quarantine storage privacy: guessed URLs never serve the file.
+    stored_name=sub_row(qsid)['file_path']
+    assert stored_name.endswith('.enc'), stored_name
+    for guess in (f'/school-uploads/{stored_name}',f'/data/school-uploads/{stored_name}',f'/static/school-uploads/{stored_name}'):
+        req('GET',guess,ast1,expected=404)
+    # At-rest encryption: sealed LLv1 bytes, plaintext nowhere on disk.
+    sealed=(sh.UPLOAD_DIR/stored_name).read_bytes()
+    assert sealed.startswith(b'LLv1') and secret_payload not in sealed, sealed[:40]
+    assert oct(sh.UPLOAD_DIR.stat().st_mode & 0o777)=='0o700', oct(sh.UPLOAD_DIR.stat().st_mode & 0o777)
+    assert (sh.UPLOAD_DIR/stored_name).stat().st_mode & 0o777==0o600
+    boot=bootstrap(at)
+    bdump=json.dumps(boot['submissions'])
+    assert 'file_path' not in bdump and 'school-uploads' not in bdump, bdump[:400]
+    # Approval: deferred notification exactly once; repeated approval refused.
+    js('POST',f'/api/school-hub/submissions/{qsid}/attachment/review',at,json={'decision':'approve'})
+    # Exactly one row PER TEACHER (teacher1 and teacher2 are both assigned to ca).
+    assert notif_count('New submission: Quarantine approval cycle')==2
+    req('POST',f'/api/school-hub/submissions/{qsid}/attachment/review',at,expected=409,json={'decision':'approve'})
+    assert notif_count('New submission: Quarantine approval cycle')==2
+    assert sub_row(qsid)['attachment_status']=='APPROVED'
+    # After approval the linked parent may download again (historical rules).
+    req('GET',f'/api/school-hub/submissions/{qsid}/file',ap1,expected=200)
+    req('GET',f'/api/school-hub/submissions/{qsid}/file',ast2,expected=403)
+    # Rejection cycle: reason required, 404 for everyone, student notified
+    # exactly once, deferred teacher notification never appears.
+    js('POST','/api/school-hub/submissions',ast1,json={'assignment_id':qa,'content':'replaced file','file_name':'again.txt','file_base64':base64.b64encode(b'SECOND-FILE-TO-BE-REJECTED').decode(),'content_type':'text/plain'})
+    assert notif_count('New submission: Quarantine approval cycle')==2  # resubmit still deferred
+    req('POST',f'/api/school-hub/submissions/{qsid}/attachment/review',at,expected=400,json={'decision':'reject','reason':''})
+    js('POST',f'/api/school-hub/submissions/{qsid}/attachment/review',at,json={'decision':'reject','reason':'Not your own work'})
+    req('GET',f'/api/school-hub/submissions/{qsid}/file',ast1,expected=404)
+    req('GET',f'/api/school-hub/submissions/{qsid}/file',a,expected=404)
+    req('GET',f'/api/school-hub/submissions/{qsid}/file',at,expected=404)
+    assert sub_row(qsid)['attachment_status']=='REJECTED'
+    assert notif_count('Submission file rejected')==1
+    assert notif_count('New submission: Quarantine approval cycle')==2  # cancelled, never sent
+    # After rejection the student may upload a fresh file: new pending cycle;
+    # approval now sends exactly one more deferred notification (new event).
+    js('POST','/api/school-hub/submissions',ast1,json={'assignment_id':qa,'content':'third try','file_name':'fixed.txt','file_base64':base64.b64encode(b'clean file this time').decode(),'content_type':'text/plain'})
+    assert notif_count('New submission: Quarantine approval cycle')==2
+    js('POST',f'/api/school-hub/submissions/{qsid}/attachment/review',at,json={'decision':'approve'})
+    assert notif_count('New submission: Quarantine approval cycle')==4  # one more per teacher, new event
+    # Replacing a still-pending file purges its sealed bytes and marks the old
+    # version SUPERSEDED (404), while approved history stays downloadable.
+    approved_versions=[v for v in js('GET',f'/api/school-hub/submissions/{qsid}/versions',ast1) if v['attachment_status']=='APPROVED']
+    assert approved_versions, 'expected at least one approved version'
+    req('GET',f"/api/school-hub/submissions/{qsid}/versions/{approved_versions[-1]['version']}/file",ast1,expected=200)
+    req('GET',f"/api/school-hub/submissions/{qsid}/versions/{approved_versions[-1]['version']}/file",ap1,expected=200)
+    js('POST','/api/school-hub/submissions',ast1,json={'assignment_id':qa,'content':'fourth','file_name':'fourth.txt','file_base64':base64.b64encode(b'fourth file pending').decode(),'content_type':'text/plain'})
+    with core.db() as c:
+        pending_name=c.execute("SELECT file_path FROM sh_submissions WHERE id=?",(qsid,)).fetchone()['file_path']
+    js('POST','/api/school-hub/submissions',ast1,json={'assignment_id':qa,'content':'fifth','file_name':'fifth.txt','file_base64':base64.b64encode(b'fifth file replaces pending').decode(),'content_type':'text/plain'})
+    assert not (sh.UPLOAD_DIR/pending_name).exists(), 'superseded pending file must be purged'
+    with core.db() as c:
+        sv=c.execute("SELECT version FROM sh_submission_versions WHERE submission_id=? AND attachment_status='SUPERSEDED' ORDER BY version DESC LIMIT 1",(qsid,)).fetchone()
+    assert sv, 'expected a SUPERSEDED version row'
+    req('GET',f'/api/school-hub/submissions/{qsid}/versions/{sv["version"]}/file',ast1,expected=404)
+    req('GET',f'/api/school-hub/submissions/{qsid}/versions/{sv["version"]}/file',a,expected=404)
+    # remove_file purges a pending attachment and clears the review state.
+    js('POST','/api/school-hub/submissions',ast1,json={'assignment_id':qa,'content':'no file now','remove_file':True})
+    row=sub_row(qsid)
+    assert row['file_path']=='' and row['attachment_status']=='', row
+    # Text-only submissions keep their immediate teacher notification.
+    qt=js('POST','/api/school-hub/assignments',at,json={'class_id':ca,'title':'Text-only notify cycle','due_date':'2999-07-01','max_points':10})['id']
+    assert notif_count('New submission: Text-only notify cycle')==0
+    js('POST','/api/school-hub/submissions',ast1,json={'assignment_id':qt,'content':'plain text work'})
+    assert notif_count('New submission: Text-only notify cycle')==2  # immediate, one per teacher
+    # A failed notification rolls the approval back and leaves it retryable.
+    qr=js('POST','/api/school-hub/assignments',at,json={'class_id':ca,'title':'Retry notify cycle','due_date':'2999-08-01','max_points':10})['id']
+    rsub=js('POST','/api/school-hub/submissions',ast1,json={'assignment_id':qr,'content':'retry me','file_name':'retry.txt','file_base64':base64.b64encode(b'retry file bytes').decode(),'content_type':'text/plain'})
+    rsid=rsub['id']
+    def _boom(*args, **kwargs):
+        from fastapi import HTTPException
+        raise HTTPException(500, 'simulated notification failure')
+    original_notify=sh._notify
+    sh._notify=_boom
+    try:
+        req('POST',f'/api/school-hub/submissions/{rsid}/attachment/review',at,expected=500,json={'decision':'approve'})
+    finally:
+        sh._notify=original_notify
+    assert sub_row(rsid)['attachment_status']=='PENDING_REVIEW', 'failed notification must roll approval back'
+    assert notif_count('New submission: Retry notify cycle')==0
+    js('POST',f'/api/school-hub/submissions/{rsid}/attachment/review',at,json={'decision':'approve'})
+    assert notif_count('New submission: Retry notify cycle')==2  # exactly one per teacher after retry
+    # Legacy rows (pre-quarantine plaintext files) keep exact old access:
+    # linked parent 200, unrelated student 403.
+    with core.db() as c:
+        school_id=c.execute("SELECT id FROM sh_schools WHERE slug='alpha'").fetchone()['id']
+        student_id=c.execute("SELECT id FROM sh_users WHERE school_id=? AND username='student1'",(school_id,)).fetchone()['id']
+        legacy_name=f"{school_id}-legacy-{os.urandom(8).hex()}.txt"
+        legacy_sid=c.execute(
+            """INSERT INTO sh_submissions(school_id,assignment_id,student_id,content,file_name,file_path,content_type,file_size,status,late,submitted_at,attachment_status)
+               VALUES(?,?,?,?,?,?,?,?,'submitted',0,datetime('now'),'')""",
+            (school_id,qa,student_id,'legacy work','legacy.txt',legacy_name,'text/plain',12),
+        ).lastrowid
+    (sh.UPLOAD_DIR/legacy_name).write_bytes(b'legacy plain text')
+    req('GET',f'/api/school-hub/submissions/{legacy_sid}/file',ap1,expected=200)
+    req('GET',f'/api/school-hub/submissions/{legacy_sid}/file',ast2,expected=403)
+    req('GET',f'/api/school-hub/submissions/{legacy_sid}/file',ast1,expected=200)
+    # Path traversal and symlink planting inside the quarantine are refused.
+    outside_path=os.path.join(root,'outside-secret.txt')
+    with open(outside_path,'w') as fh: fh.write('must not leak')
+    with core.db() as c:
+        trav_sid=c.execute(
+            """INSERT INTO sh_submissions(school_id,assignment_id,student_id,content,file_name,file_path,content_type,file_size,status,late,submitted_at,attachment_status)
+               VALUES(?,?,?,?,?,?,?,?,'submitted',0,datetime('now'),'')""",
+            (school_id,qa,student_id,'traversal','t.txt','../outside-secret.txt','text/plain',1),
+        ).lastrowid
+    req('GET',f'/api/school-hub/submissions/{trav_sid}/file',ast1,expected=404)
+    link_name=f"{school_id}-evil-{os.urandom(6).hex()}.enc"
+    link_path=sh.UPLOAD_DIR/link_name
+    symlink_ok=True
+    try:
+        os.symlink(outside_path,link_path)
+    except OSError:
+        symlink_ok=False
+    if symlink_ok:
+        with core.db() as c:
+            evil_sid=c.execute(
+                """INSERT INTO sh_submissions(school_id,assignment_id,student_id,content,file_name,file_path,content_type,file_size,status,late,submitted_at,attachment_status)
+                   VALUES(?,?,?,?,?,?,?,?,'submitted',0,datetime('now'),'')""",
+                (school_id,qa,student_id,'symlink','s.txt',link_name,'text/plain',1),
+            ).lastrowid
+        req('GET',f'/api/school-hub/submissions/{evil_sid}/file',ast1,expected=404)
+        link_path.unlink(missing_ok=True)
     # Exam approval visibility and audited edits.
     exam=js('POST','/api/school-hub/exams',a,json={'class_id':ca,'title':'Math exam','subject':'Math','exam_date':'2026-12-01','academic_year':'2026','max_marks':100})
     eid=exam['id']

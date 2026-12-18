@@ -27,6 +27,11 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
     server: {
       host: '0.0.0.0',
       allowedHosts: true,
+      fs: {
+        // Quarantine privacy: the dev file server must never serve private
+        // AuraScan data (submission attachments, face images, vault keys).
+        deny: ['**/aurascan/data/**', '**/aurascan/data'],
+      },
       proxy: {
         // These are server-side development proxies; browser code never calls
         // a sandbox localhost URL. Combined production uses server.mjs instead.
