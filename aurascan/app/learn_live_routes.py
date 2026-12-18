@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 
 from app import brain_content
 from app import learn_live_core as ll
+from app import local_ai
 from app import main as core
 from app import school_hub as school_hub_auth
 
@@ -55,6 +56,27 @@ def _classes(connection: sqlite3.Connection, school: sqlite3.Row, values: list[A
     return result
 
 
+def _teacher_external_ids(connection: sqlite3.Connection, school: sqlite3.Row, values: list[Any]) -> list[str]:
+    result = []
+    match = re.fullmatch(r"school-hub:(\d+)", school["school_key"])
+    for value in values:
+        external = str(value).strip()[:200]
+        if not external.startswith(("school-hub:", "supabase:", "aurascan:")):
+            raise HTTPException(400, "Invalid teacher account identifier")
+        if external.startswith("school-hub:"):
+            if not match or not re.fullmatch(r"school-hub:\d+", external):
+                raise HTTPException(400, "Teacher does not belong to this school")
+            with core.db() as school_db:
+                user = school_db.execute(
+                    "SELECT id FROM sh_users WHERE id=? AND school_id=? AND active=1",
+                    (int(external.split(":", 1)[1]), int(match.group(1))),
+                ).fetchone()
+            if not user:
+                raise HTTPException(400, "Teacher does not belong to this school")
+        result.append(external)
+    return sorted(set(result))
+
+
 def _subject(connection: sqlite3.Connection, school: sqlite3.Row, name: str, require_enabled: bool = True) -> str:
     name = str(name or "General").strip()[:120] or "General"
     row = connection.execute(
@@ -94,12 +116,26 @@ def _safe_document(row: sqlite3.Row) -> dict:
     result = ll.document_dict(row)
     for key in ("storage_area", "storage_name", "owner_external_id", "extracted_text"):
         result.pop(key, None)
+    try:
+        result["security_flags"] = json.loads(result.get("security_flags") or "[]")
+    except (TypeError, json.JSONDecodeError):
+        result["security_flags"] = []
     return result
 
 
 def _access_dict(row: sqlite3.Row) -> dict:
     result = dict(row)
     for key in ("subjects", "class_ids"):
+        try:
+            result[key] = json.loads(result.get(key) or "[]")
+        except (TypeError, json.JSONDecodeError):
+            result[key] = []
+    return result
+
+
+def _subject_dict(row: sqlite3.Row) -> dict:
+    result = dict(row)
+    for key in ("class_ids", "topics", "learning_objectives", "teacher_external_ids"):
         try:
             result[key] = json.loads(result.get(key) or "[]")
         except (TypeError, json.JSONDecodeError):
@@ -540,6 +576,8 @@ def review_document(request: Request, document_id: int, payload: dict):
     identity, connection, school, access = ll.require_ai_connection(request)
     try:
         row = ll.get_document(connection, school, document_id)
+        if json.loads(row["security_flags"] or "[]"):
+            raise HTTPException(400, "Resolve the document safety flags before approval")
         administrator = ll.is_admin(identity, access)
         teacher = _is_teacher(identity)
         if not administrator and not teacher:
@@ -599,6 +637,7 @@ def withdraw_document(request: Request, document_id: int):
         connection.execute("UPDATE ll_documents SET status='WITHDRAWN',updated_at=? WHERE id=?", (ll.now(), document_id))
         connection.execute("UPDATE ll_chunks SET active=0 WHERE document_id=?", (document_id,))
         connection.execute("UPDATE ll_documents SET extracted_text=NULL WHERE id=?", (document_id,))
+        ll.retire_knowledge_document(connection, document_id)
         ll.delete_private_file(row)
         ll.audit(connection, identity, school["id"], "Document withdrawn", f"document #{document_id}")
         return {"ok": True, "status": "WITHDRAWN"}
@@ -623,6 +662,7 @@ def delete_document(request: Request, document_id: int):
         connection.execute("UPDATE ll_documents SET status='DELETED',deleted_at=?,updated_at=? WHERE id=?", (ll.now(), ll.now(), document_id))
         connection.execute("UPDATE ll_chunks SET active=0,content=?,embedding=? WHERE document_id=?", (b"", b"", document_id))
         connection.execute("UPDATE ll_documents SET extracted_text=NULL WHERE id=?", (document_id,))
+        ll.retire_knowledge_document(connection, document_id)
         ll.delete_private_file(row)
         ll.audit(connection, identity, school["id"], "Document deleted", f"document #{document_id}")
         return {"ok": True, "status": "DELETED"}
@@ -675,12 +715,45 @@ async def revise_document(request: Request, document_id: int, file: UploadFile =
 # Administration, subjects, quotas and audit
 
 
+def _admin_ai_details(connection: sqlite3.Connection, school: sqlite3.Row) -> dict:
+    datasets = [dict(row) for row in connection.execute(
+        "SELECT id,name,status,example_count,source_count,created_by,created_at,approved_at,updated_at FROM ll_training_datasets WHERE school_id=? ORDER BY id DESC",
+        (school["id"],),
+    ).fetchall()]
+    runs = [dict(row) for row in connection.execute(
+        "SELECT id,dataset_id,status,pause_requested,model_id,error,created_at,updated_at FROM ll_training_runs WHERE school_id=? ORDER BY id DESC LIMIT 30",
+        (school["id"],),
+    ).fetchall()]
+    models = []
+    for row in connection.execute(
+        "SELECT id,version,status,weights_sha256,metrics,training_run_id,created_by,created_at,promoted_at FROM ll_models WHERE school_id=? ORDER BY id DESC",
+        (school["id"],),
+    ).fetchall():
+        item = dict(row)
+        try:
+            item["metrics"] = json.loads(item["metrics"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            item["metrics"] = {}
+        models.append(item)
+    feedback = [dict(row) for row in connection.execute(
+        "SELECT id,academic_record_id,subject,topic,difficulty,status,document_id,created_at,reviewed_at FROM ll_feedback_reviews WHERE school_id=? ORDER BY id DESC LIMIT 100",
+        (school["id"],),
+    ).fetchall()]
+    storage = {}
+    for area in ("quarantine", "teacher-review", "approved-knowledge", "student-notes", "academic-records", "training-data", "model-weights", "audit-logs"):
+        directory = ll.STORAGE / area / str(school["id"])
+        files = [path for path in directory.rglob("*") if path.is_file()] if directory.is_dir() else []
+        storage[area] = {"files": len(files), "bytes": sum(path.stat().st_size for path in files)}
+    return {"ai": ll.model_status(school["id"]), "datasets": datasets, "training_runs": runs,
+            "models": models, "feedback_reviews": feedback, "storage": storage}
+
+
 @router.get("/admin/config")
 def admin_config(request: Request):
     identity, connection, school, _access = ll.require_admin(request)
     try:
         settings = connection.execute("SELECT * FROM ll_settings WHERE school_id=?", (school["id"],)).fetchone()
-        subjects = connection.execute("SELECT id,name,enabled FROM ll_subjects WHERE school_id=? ORDER BY name", (school["id"],)).fetchall()
+        subjects = connection.execute("SELECT * FROM ll_subjects WHERE school_id=? ORDER BY name", (school["id"],)).fetchall()
         documents = connection.execute("SELECT status,COUNT(*) AS count FROM ll_documents WHERE school_id=? AND deleted_at IS NULL GROUP BY status", (school["id"],)).fetchall()
         settings_dict = dict(settings) if settings else {}
         if settings_dict:
@@ -688,9 +761,10 @@ def admin_config(request: Request):
                 settings_dict["assessment_restrictions"] = json.loads(settings_dict.get("assessment_restrictions") or "{}")
             except (TypeError, json.JSONDecodeError):
                 settings_dict["assessment_restrictions"] = {}
+        details = _admin_ai_details(connection, school)
         return {"school": {"id": school["id"], "key": school["school_key"], "name": school["name"]},
-                "settings": settings_dict, "subjects": [dict(row) for row in subjects],
-                "document_counts": {row["status"]: row["count"] for row in documents}, "model": ll.model_status(),
+                "settings": settings_dict, "subjects": [_subject_dict(row) for row in subjects],
+                "document_counts": {row["status"]: row["count"] for row in documents}, "model": details["ai"], **details,
                 "workflow": ["PENDING_SECURITY_SCAN", "QUARANTINED", "REJECTED", "PENDING_REVIEW", "APPROVED_PRIVATE", "APPROVED_CLASS", "APPROVED_SCHOOL", "WITHDRAWN", "DELETED"]}
     except Exception:
         connection.rollback()
@@ -740,10 +814,21 @@ def add_subject(request: Request, payload: dict):
         name = str(payload.get("name") or "").strip()[:120]
         if not name:
             raise HTTPException(400, "Subject name is required")
-        connection.execute("INSERT INTO ll_subjects(school_id,name,enabled) VALUES(?,?,?) ON CONFLICT(school_id,name) DO UPDATE SET enabled=excluded.enabled",
-                           (school["id"], name, int(bool(payload.get("enabled", True)))))
+        class_ids = _classes(connection, school, _list(payload.get("class_ids")))
+        teacher_ids = _teacher_external_ids(connection, school, _list(payload.get("teacher_external_ids")))
+        topics = [str(item).strip()[:160] for item in _list(payload.get("topics")) if str(item).strip()]
+        objectives = [str(item).strip()[:500] for item in _list(payload.get("learning_objectives")) if str(item).strip()]
+        connection.execute(
+            """INSERT INTO ll_subjects(school_id,name,enabled,curriculum,syllabus,grade,class_ids,topics,learning_objectives,teacher_external_ids)
+               VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(school_id,name) DO UPDATE SET enabled=excluded.enabled,
+               curriculum=excluded.curriculum,syllabus=excluded.syllabus,grade=excluded.grade,class_ids=excluded.class_ids,
+               topics=excluded.topics,learning_objectives=excluded.learning_objectives,teacher_external_ids=excluded.teacher_external_ids""",
+            (school["id"], name, int(bool(payload.get("enabled", True))), str(payload.get("curriculum") or "")[:500],
+             str(payload.get("syllabus") or "")[:2000], str(payload.get("grade") or "")[:120], json.dumps(class_ids),
+             json.dumps(topics), json.dumps(objectives), json.dumps(teacher_ids)),
+        )
         ll.audit(connection, identity, school["id"], "Subject configured", name)
-        return {"ok": True, "name": name}
+        return {"ok": True, "name": name, "class_ids": class_ids, "teacher_external_ids": teacher_ids}
     except Exception:
         connection.rollback()
         raise
@@ -759,10 +844,21 @@ def update_subject(request: Request, subject_id: int, payload: dict):
         row = connection.execute("SELECT * FROM ll_subjects WHERE id=? AND school_id=?", (subject_id, school["id"])).fetchone()
         if not row:
             raise HTTPException(404, "Subject not found")
-        enabled = bool(payload.get("enabled", row["enabled"]))
-        connection.execute("UPDATE ll_subjects SET enabled=? WHERE id=?", (int(enabled), subject_id))
-        ll.audit(connection, identity, school["id"], "Subject enabled state changed", f"{row['name']}; enabled={enabled}")
-        return {"ok": True, "enabled": enabled}
+        values: dict[str, Any] = {"enabled": int(bool(payload.get("enabled", row["enabled"])))}
+        for key in ("curriculum", "syllabus", "grade"):
+            if key in payload:
+                values[key] = str(payload.get(key) or "")[:2000 if key == "syllabus" else 500]
+        if "class_ids" in payload:
+            values["class_ids"] = json.dumps(_classes(connection, school, _list(payload.get("class_ids"))))
+        if "teacher_external_ids" in payload:
+            values["teacher_external_ids"] = json.dumps(_teacher_external_ids(connection, school, _list(payload.get("teacher_external_ids"))))
+        for key in ("topics", "learning_objectives"):
+            if key in payload:
+                values[key] = json.dumps([str(item).strip()[:500] for item in _list(payload.get(key)) if str(item).strip()])
+        assignments = ",".join(f"{key}=?" for key in values)
+        connection.execute(f"UPDATE ll_subjects SET {assignments} WHERE id=? AND school_id=?", (*values.values(), subject_id, school["id"]))
+        ll.audit(connection, identity, school["id"], "Subject configuration changed", row["name"])
+        return {"ok": True, "subject": _subject_dict(connection.execute("SELECT * FROM ll_subjects WHERE id=?", (subject_id,)).fetchone())}
     except Exception:
         connection.rollback()
         raise
@@ -860,6 +956,170 @@ def update_access(request: Request, external_user_id: str, payload: dict):
         connection.close()
 
 
+@router.post("/admin/training/datasets", status_code=201)
+def create_dataset(request: Request, payload: dict):
+    identity, connection, school, _access = ll.require_admin(request)
+    try:
+        dataset_id = ll.create_training_dataset(
+            connection, school, identity, str(payload.get("name") or ""),
+            candidate_ids=_list(payload.get("candidate_ids")), examples=payload.get("examples"),
+        )
+        return {"ok": True, "id": dataset_id, "status": "DRAFT", "notice": "Dataset drafted; explicit approval is required before training"}
+    except (ValueError, TypeError) as error:
+        connection.rollback()
+        raise HTTPException(400, str(error)[:500])
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.commit()
+        connection.close()
+
+
+@router.post("/admin/training/datasets/{dataset_id}/approve")
+def approve_dataset(request: Request, dataset_id: int):
+    identity, connection, school, _access = ll.require_admin(request)
+    try:
+        row = connection.execute("SELECT * FROM ll_training_datasets WHERE id=? AND school_id=?", (dataset_id, school["id"])).fetchone()
+        if not row:
+            raise HTTPException(404, "Training dataset not found")
+        if row["status"] != "DRAFT":
+            raise HTTPException(409, "Only a draft dataset can be approved")
+        connection.execute(
+            "UPDATE ll_training_datasets SET status='APPROVED',approved_by=?,approved_at=?,updated_at=? WHERE id=?",
+            (identity["external_user_id"], ll.now(), ll.now(), dataset_id),
+        )
+        ll.audit(connection, identity, school["id"], "Training dataset approved", f"dataset #{dataset_id}")
+        return {"ok": True, "id": dataset_id, "status": "APPROVED"}
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.commit()
+        connection.close()
+
+
+@router.post("/admin/training/runs", status_code=202)
+def start_training_run(request: Request, payload: dict):
+    identity, connection, school, _access = ll.require_admin(request)
+    try:
+        dataset_id = int(payload.get("dataset_id") or 0)
+        run = local_ai.start_training(school["id"], dataset_id, identity["external_user_id"])
+        ll.audit(connection, identity, school["id"], "Controlled training run started", f"run #{run['id']}; dataset #{dataset_id}")
+        return {"ok": True, "run": run, "notice": "Training runs in controlled batches; promotion requires separate approval"}
+    except (ValueError, TypeError, local_ai.LocalModelError) as error:
+        connection.rollback()
+        raise HTTPException(409, str(error)[:500])
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.commit()
+        connection.close()
+
+
+@router.post("/admin/training/runs/{run_id}/pause")
+def pause_training_run(request: Request, run_id: int):
+    identity, connection, school, _access = ll.require_admin(request)
+    try:
+        if not local_ai.pause_training(school["id"], run_id):
+            raise HTTPException(404, "Training run not found")
+        ll.audit(connection, identity, school["id"], "Training paused", f"run #{run_id}")
+        return {"ok": True, "run_id": run_id, "status": "PAUSE_REQUESTED"}
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.commit()
+        connection.close()
+
+
+@router.post("/admin/models/{model_id}/promote")
+def promote_model(request: Request, model_id: int):
+    identity, connection, school, _access = ll.require_admin(request)
+    try:
+        row = connection.execute("SELECT * FROM ll_models WHERE id=? AND school_id=?", (model_id, school["id"])).fetchone()
+        if not row or row["status"] != "STAGED":
+            raise HTTPException(404, "Staged model not found")
+        connection.execute("UPDATE ll_models SET status='RETIRED' WHERE school_id=? AND status='PRODUCTION'", (school["id"],))
+        connection.execute("UPDATE ll_models SET status='PRODUCTION',promoted_at=? WHERE id=?", (ll.now(), model_id))
+        ll.audit(connection, identity, school["id"], "Local model promoted", f"model #{model_id}; {row['version']}")
+        return {"ok": True, "model_id": model_id, "status": "PRODUCTION"}
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.commit()
+        connection.close()
+
+
+@router.post("/admin/models/{model_id}/rollback")
+def rollback_model(request: Request, model_id: int):
+    identity, connection, school, _access = ll.require_admin(request)
+    try:
+        row = connection.execute("SELECT * FROM ll_models WHERE id=? AND school_id=?", (model_id, school["id"])).fetchone()
+        if not row or row["status"] not in {"STAGED", "RETIRED", "ROLLED_BACK"}:
+            raise HTTPException(404, "Rollback model not found")
+        connection.execute("UPDATE ll_models SET status='ROLLED_BACK' WHERE school_id=? AND status='PRODUCTION'", (school["id"],))
+        connection.execute("UPDATE ll_models SET status='PRODUCTION',promoted_at=? WHERE id=?", (ll.now(), model_id))
+        ll.audit(connection, identity, school["id"], "Local model rolled back", f"model #{model_id}; {row['version']}")
+        return {"ok": True, "model_id": model_id, "status": "PRODUCTION", "notice": "Previous model version preserved"}
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.commit()
+        connection.close()
+
+
+@router.post("/admin/feedback/{review_id}/review")
+def review_feedback(request: Request, review_id: int, payload: dict):
+    identity, connection, school, _access = ll.require_admin(request)
+    try:
+        review = connection.execute("SELECT * FROM ll_feedback_reviews WHERE id=? AND school_id=?", (review_id, school["id"])).fetchone()
+        if not review:
+            raise HTTPException(404, "Feedback review not found")
+        decision = str(payload.get("decision") or "")
+        if decision == "REJECTED":
+            connection.execute("UPDATE ll_feedback_reviews SET status='REJECTED',reviewed_by=?,reviewed_at=? WHERE id=?",
+                               (identity["external_user_id"], ll.now(), review_id))
+            ll.audit(connection, identity, school["id"], "Feedback explanation rejected", f"review #{review_id}")
+            return {"ok": True, "status": "REJECTED"}
+        if decision != "APPROVED":
+            raise HTTPException(400, "Choose APPROVED or REJECTED")
+        explanation = str(payload.get("explanation") or "").strip()
+        if len(explanation) < 20 or len(explanation) > 12000:
+            raise HTTPException(400, "Provide an anonymized educational explanation of 20–12000 characters")
+        if ll._prompt_injection_flags(explanation) or ll._training_sensitive(explanation):
+            raise HTTPException(400, "The explanation contains unsafe instructions or sensitive information")
+        academic = connection.execute("SELECT * FROM ll_academic_records WHERE id=? AND school_id=?", (review["academic_record_id"], school["id"])).fetchone()
+        selected_classes = _classes(connection, school, _list(payload.get("class_ids", json.loads(academic["class_ids"] or "[]") if academic else [])))
+        if not selected_classes:
+            raise HTTPException(400, "Select at least one authorized class")
+        subject = _subject(connection, school, review["subject"], require_enabled=True)
+        storage_name = ll.write_private_file("quarantine", school["id"], identity["external_user_id"], explanation.encode("utf-8"), "feedback.txt")
+        cursor = connection.execute(
+            """INSERT INTO ll_documents(school_id,owner_external_id,owner_name,area,storage_area,storage_name,original_name,
+                   content_type,size,status,visibility,class_ids,subject,extracted_text,security_scan,security_flags,extraction_status,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (school["id"], identity["external_user_id"], "Anonymized teacher feedback", "library", "quarantine", storage_name,
+             f"Approved feedback: {review['topic']}"[:255], "text/plain", len(explanation.encode("utf-8")), "APPROVED_CLASS", "class",
+             json.dumps(selected_classes), subject, ll.seal_text(explanation), "passed_builtin_signature", "[]", "EXTRACTED", ll.now(), ll.now()),
+        )
+        document_id = int(cursor.lastrowid)
+        ll.index_document(connection, document_id)
+        connection.execute("UPDATE ll_feedback_reviews SET status='APPROVED',document_id=?,reviewed_by=?,reviewed_at=? WHERE id=?",
+                           (document_id, identity["external_user_id"], ll.now(), review_id))
+        ll.audit(connection, identity, school["id"], "Anonymized feedback published", f"review #{review_id}; document #{document_id}")
+        return {"ok": True, "status": "APPROVED", "document_id": document_id}
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.commit()
+        connection.close()
+
+
 @router.get("/admin/audit")
 def admin_audit(request: Request, limit: int = Query(100, ge=1, le=500)):
     identity, connection, school, _access = ll.require_admin(request)
@@ -924,17 +1184,6 @@ def admin_backup_download(request: Request, filename: str):
 # Private conversations and retrieval-augmented local inference
 
 
-SUBJECT_WORDS = {
-    "Mathematics": {"math", "mathematics", "equation", "equations", "algebra", "geometry", "fraction", "fractions", "solve", "calculate", "number", "numbers", "formula"},
-    "Biology": {"biology", "cell", "cells", "photosynthesis", "human", "brain", "anatomy", "organism", "DNA", "genetics", "ecosystem"},
-    "Chemistry": {"chemistry", "chemical", "atom", "atoms", "molecule", "reaction", "acid", "base", "periodic"},
-    "Physics": {"physics", "force", "motion", "energy", "electric", "electricity", "velocity", "gravity", "wave"},
-    "Geography": {"geography", "country", "countries", "river", "mountain", "climate", "map", "population"},
-    "History": {"history", "historical", "war", "treaty", "century", "empire", "independence"},
-    "English": {"english", "grammar", "essay", "poem", "poetry", "verb", "noun", "literature"},
-    "Computer studies": {"computer", "computing", "programming", "algorithm", "python", "binary", "software", "code"},
-    "General": {"school", "lesson", "study", "revision", "homework", "learning"},
-}
 STOP_WORDS = {"the", "a", "an", "and", "or", "to", "of", "in", "on", "is", "are", "what", "how", "why", "give", "explain", "please", "me", "my", "this", "that", "with", "for"}
 
 
@@ -961,21 +1210,62 @@ def _related_to_sources(question: str, sources: list[dict]) -> bool:
 
 
 def _infer_subject(connection: sqlite3.Connection, school: sqlite3.Row, question: str) -> str | None:
-    enabled = [row[0] for row in connection.execute("SELECT name FROM ll_subjects WHERE school_id=? AND enabled=1", (school["id"],))]
-    lowered = question.lower()
+    """Infer only from subjects actually configured by this school.
+
+    There is deliberately no built-in Biology/Mathematics keyword dictionary.
+    A school can add any subject and the same retrieval path applies to it.
+    """
+    enabled = [row[0] for row in connection.execute(
+        "SELECT name FROM ll_subjects WHERE school_id=? AND enabled=1", (school["id"],),
+    )]
+    lowered = question.casefold()
+    prefix = question.split(":", 1)[0].strip().casefold() if ":" in question else ""
+    for name in enabled:
+        if prefix == name.casefold():
+            return name
     scores = []
-    if "Mathematics" in enabled and re.search(r"\d+\s*[+*/=^-]\s*\d+", lowered):
-        scores.append((3, "Mathematics"))
-    for subject in enabled:
-        words = SUBJECT_WORDS.get(subject, set())
-        score = sum(1 for word in words if re.search(r"\b" + re.escape(word.lower()) + r"\b", lowered))
-        if score:
-            scores.append((score, subject))
-    if scores:
-        return max(scores)[1]
-    # Document matching is performed with the signed-in user's authorization in
-    # the chat route; no external classifier or model is involved here.
-    return None
+    for name in enabled:
+        if re.search(r"(?<!\w)" + re.escape(name.casefold()) + r"(?!\w)", lowered):
+            scores.append((len(name), name))
+    return max(scores)[1] if scores else None
+
+
+def _check_subject_access(connection: sqlite3.Connection, school: sqlite3.Row, identity: dict,
+                          access: sqlite3.Row, subject: str) -> None:
+    row = connection.execute(
+        "SELECT * FROM ll_subjects WHERE school_id=? AND name=? AND enabled=1", (school["id"], subject),
+    ).fetchone()
+    if not row:
+        raise HTTPException(403, "This subject is not enabled for your school")
+    allowed = set(json.loads(access["subjects"] or "[]"))
+    if allowed and subject not in allowed:
+        raise HTTPException(403, "This subject is not permitted for your account")
+    teacher_ids = set(json.loads(row["teacher_external_ids"] or "[]"))
+    class_ids = set(json.loads(row["class_ids"] or "[]"))
+    if teacher_ids and _is_teacher(identity) and identity["external_user_id"] not in teacher_ids and not ll.is_admin(identity, access):
+        raise HTTPException(403, "This subject is assigned to other teachers")
+    if class_ids and not class_ids & set(identity.get("class_ids", [])) and not ll.is_admin(identity, access):
+        raise HTTPException(403, "This subject is not assigned to your class")
+
+
+def _permitted_subjects(connection: sqlite3.Connection, school: sqlite3.Row, identity: dict,
+                        access: sqlite3.Row) -> set[str]:
+    """Resolve the subjects this identity may retrieve before decrypting passages."""
+    allowed = set(json.loads(access["subjects"] or "[]"))
+    permitted: set[str] = set()
+    rows = connection.execute(
+        "SELECT name FROM ll_subjects WHERE school_id=? AND enabled=1", (school["id"],),
+    ).fetchall()
+    for row in rows:
+        name = row["name"]
+        if allowed and name not in allowed:
+            continue
+        try:
+            _check_subject_access(connection, school, identity, access, name)
+        except HTTPException:
+            continue
+        permitted.add(name)
+    return permitted
 
 
 def _conversation_access(connection: sqlite3.Connection, school: sqlite3.Row, identity: dict, conversation_id: int) -> sqlite3.Row:
@@ -990,11 +1280,12 @@ def ai_subjects(request: Request):
     identity, connection, school, access = ll.require_ai_access(request)
     try:
         subjects = connection.execute(
-            "SELECT id,name,enabled FROM ll_subjects WHERE school_id=? ORDER BY name", (school["id"],),
+            "SELECT * FROM ll_subjects WHERE school_id=? ORDER BY name", (school["id"],),
         ).fetchall()
         settings = connection.execute("SELECT ai_enabled,assessment_restrictions FROM ll_settings WHERE school_id=?", (school["id"],)).fetchone()
-        return {"school": school["name"], "subjects": [dict(row) for row in subjects if row["enabled"]],
-                "allowed_subjects": json.loads(access["subjects"] or "[]"), "model": ll.model_status(),
+        return {"school": school["name"], "subjects": [_subject_dict(row) for row in subjects if row["enabled"]],
+                "allowed_subjects": json.loads(access["subjects"] or "[]"), "class_ids": json.loads(access["class_ids"] or "[]"),
+                "model": ll.model_status(school["id"]),
                 "can_admin": ll.is_admin(identity, access),
                 "can_review": ll.is_admin(identity, access) or _is_teacher(identity),
                 "assessment_restrictions": json.loads(settings["assessment_restrictions"] or "{}") if settings else {}}
@@ -1008,9 +1299,9 @@ def ai_subjects(request: Request):
 
 @router.get("/ai/model")
 def ai_model(request: Request):
-    _identity, connection, _school, _access = ll.require_ai_connection(request)
+    _identity, connection, school, _access = ll.require_ai_access(request)
     try:
-        return ll.model_status()
+        return ll.model_status(school["id"])
     except Exception:
         connection.rollback()
         raise
@@ -1107,9 +1398,23 @@ def chat(request: Request, payload: dict):
         if requested_subject:
             if requested_subject not in enabled or allowed and requested_subject not in allowed:
                 return JSONResponse(status_code=400, content={"error": "OUTSIDE_SCOPE", "message": OUTSIDE_SCOPE, "detail": OUTSIDE_SCOPE})
+            _check_subject_access(connection, school, identity, access, requested_subject)
             subject = requested_subject
         else:
             subject = _infer_subject(connection, school, question)
+            if subject:
+                # Check a subject inferred from the question before any source
+                # passage is decrypted for retrieval.
+                _check_subject_access(connection, school, identity, access, subject)
+        selected_classes = None
+        if payload.get("class_id") is not None:
+            try:
+                selected_class = int(payload.get("class_id"))
+            except (TypeError, ValueError):
+                raise HTTPException(400, "Invalid class selection")
+            if selected_class not in set(identity.get("class_ids", [])) and not ll.is_admin(identity, access):
+                raise HTTPException(403, "You cannot use another class's learning level")
+            selected_classes = {selected_class}
         if conversation_id is None:
             conversation_id = payload.get("conversation_id")
         if conversation_id is not None:
@@ -1118,26 +1423,33 @@ def chat(request: Request, payload: dict):
             cursor = connection.execute("INSERT INTO ll_conversations(school_id,external_user_id,title,created_at) VALUES(?,?,?,?)",
                                         (school["id"], identity["external_user_id"], question[:80], ll.now()))
             conversation_id = int(cursor.lastrowid)
-        # Private notes and academic records are never AI knowledge.  Only
-        # explicitly approved, authorized library/shared rows are retrieved.
-        # Retrieval is authorization-filtered before any scope decision; no
-        # unauthorized source is ever returned to the caller.
-        candidate_sources = ll.retrieve_sources(identity, school, requested_subject, question, 10)
+        # Retrieval is filtered by school, role, class, subject and approval
+        # before any source text is decrypted or returned.
+        retrieval_subject = subject or ""
+        retrieval_allowed = allowed or None
+        if not subject:
+            # Ambiguous questions may infer a subject from authorized sources,
+            # but only subjects permitted for this identity are read/decrypted.
+            retrieval_allowed = _permitted_subjects(connection, school, identity, access)
+        candidate_sources = ll.retrieve_sources(
+            identity, school, retrieval_subject, question, 10,
+            class_ids=selected_classes, allowed_subjects=retrieval_allowed,
+        )
         if not subject and candidate_sources and _related_to_sources(question, candidate_sources):
             subject = candidate_sources[0]["subject"]
         if subject:
+            _check_subject_access(connection, school, identity, access, subject)
             sources = [source for source in candidate_sources
                        if source["subject"].casefold() in {subject.casefold(), "general"}]
         else:
             sources = []
         related = bool(sources) and _related_to_sources(question, sources)
-        subject_match = any(re.search(r"\b" + re.escape(word.lower()) + r"\b", question.lower()) for word in SUBJECT_WORDS.get(subject or "", set()))
-        if not subject or (not related and not subject_match):
+        if not subject:
             connection.execute(
                 "INSERT INTO ll_messages(conversation_id,school_id,external_user_id,role,content,sources,model_status,created_at) VALUES(?,?,?,?,?,?,?,?)",
                 (conversation_id, school["id"], identity["external_user_id"], "user", ll.seal_text(question), "[]", "OUTSIDE_SCOPE", ll.now()),
             )
-            ll.audit(connection, identity, school["id"], "Outside-scope question refused", "No source or model answer generated")
+            ll.audit(connection, identity, school["id"], "Outside-scope question refused", "No source or answer generated")
             return JSONResponse(status_code=400, content={"error": "OUTSIDE_SCOPE", "message": OUTSIDE_SCOPE, "detail": OUTSIDE_SCOPE, "conversation_id": conversation_id})
         if not sources:
             connection.execute(
@@ -1146,6 +1458,12 @@ def chat(request: Request, payload: dict):
             )
             return JSONResponse(status_code=422, content={"error": "INSUFFICIENT_SOURCES", "status": "INSUFFICIENT_SOURCES",
                                                                "message": "No authorized approved source contains enough relevant information. Ask your teacher to provide an approved resource.", "conversation_id": conversation_id})
+        if not related:
+            connection.execute(
+                "INSERT INTO ll_messages(conversation_id,school_id,external_user_id,role,content,sources,model_status,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (conversation_id, school["id"], identity["external_user_id"], "user", ll.seal_text(question), "[]", "OUTSIDE_SCOPE", ll.now()),
+            )
+            return JSONResponse(status_code=400, content={"error": "OUTSIDE_SCOPE", "message": OUTSIDE_SCOPE, "detail": OUTSIDE_SCOPE, "conversation_id": conversation_id})
         mode = str(payload.get("mode") or "explain")
         if mode not in {"explain", "steps", "math", "example", "practice", "revision", "feedback", "gap"}:
             raise HTTPException(400, "Invalid learning mode")
@@ -1153,32 +1471,32 @@ def chat(request: Request, payload: dict):
             restrictions = json.loads(connection.execute("SELECT assessment_restrictions FROM ll_settings WHERE school_id=?", (school["id"],)).fetchone()[0] or "{}")
             if not restrictions.get("teacher_controlled_support", True):
                 raise HTTPException(403, "This school has disabled assessment support for this request")
-            # Even when support is enabled, this endpoint never marks an
-            # assignment complete or submits a grade.
+            # This endpoint never marks an assignment complete or submits a grade.
+        source_refs = [{"document_id": source["document_id"], "title": source["title"], "heading": source["heading"]} for source in sources]
         connection.execute(
             "INSERT INTO ll_messages(conversation_id,school_id,external_user_id,role,content,sources,model_status,created_at) VALUES(?,?,?,?,?,?,?,?)",
-            (conversation_id, school["id"], identity["external_user_id"], "user", ll.seal_text(question), json.dumps([{
-                "document_id": source["document_id"], "title": source["title"], "heading": source["heading"]
-            } for source in sources]), "RETRIEVING", ll.now()),
+            (conversation_id, school["id"], identity["external_user_id"], "user", ll.seal_text(question), json.dumps(source_refs), "RETRIEVING", ll.now()),
         )
-        try:
-            answer = ll.run_local_model(question, sources, mode)
-        except ll.ExtractionUnavailable as error:
-            connection.execute(
-                "INSERT INTO ll_messages(conversation_id,school_id,external_user_id,role,content,sources,model_status,created_at) VALUES(?,?,?,?,?,?,?,?)",
-                (conversation_id, school["id"], identity["external_user_id"], "assistant", ll.seal_text(""), json.dumps([]), "BLOCKED", ll.now()),
-            )
-            ll.audit(connection, identity, school["id"], "Local inference blocked", str(error)[:500])
-            return JSONResponse(status_code=503, content={"error": "MODEL_BLOCKED", "status": "BLOCKED", "message": str(error), "sources": sources, "conversation_id": conversation_id})
+        result = None
+        if ll.model_status(school["id"])["status"] == "LOCAL_AI_MODEL":
+            try:
+                result = ll.run_local_model(question, sources, mode, school["id"])
+            except Exception as error:
+                # A missing, broken or ungrounded generative model never causes
+                # a 503 when authorized extractive knowledge can still help.
+                ll.audit(connection, identity, school["id"], "Local model fell back to knowledge mode", str(error)[:500])
+        if result is None:
+            result = local_ai.knowledge_answer(question, sources, mode)
         connection.execute(
             "INSERT INTO ll_messages(conversation_id,school_id,external_user_id,role,content,sources,model_status,created_at) VALUES(?,?,?,?,?,?,?,?)",
-            (conversation_id, school["id"], identity["external_user_id"], "assistant", ll.seal_text(answer),
-             json.dumps([{"document_id": source["document_id"], "title": source["title"], "heading": source["heading"]} for source in sources]),
-             "LOCAL_RESPONSE_UNVERIFIED", ll.now()),
+            (conversation_id, school["id"], identity["external_user_id"], "assistant", ll.seal_text(result["answer"]),
+             json.dumps(source_refs), result["model_status"], ll.now()),
         )
-        ll.audit(connection, identity, school["id"], "Local AI answer recorded", f"conversation #{conversation_id}; sources={len(sources)}")
-        return {"conversation_id": conversation_id, "answer": answer, "sources": sources, "model_status": "LOCAL_RESPONSE_UNVERIFIED",
-                "mode": mode, "notice": "The response came from the configured local interface; verify it with your teacher and approved sources."}
+        ll.audit(connection, identity, school["id"], "Local learning answer recorded", f"conversation #{conversation_id}; mode={result['model_status']}; sources={len(sources)}")
+        return {"conversation_id": conversation_id, "answer": result["answer"], "sources": sources,
+                "model_status": result["model_status"], "status": result["model_status"],
+                "operating_mode": result["operating_mode"], "grounding": result["grounding"],
+                "mode": mode, "notice": result["notice"]}
     except (ValueError, TypeError, json.JSONDecodeError):
         raise HTTPException(400, "Invalid chat request")
     except Exception:
@@ -1187,6 +1505,22 @@ def chat(request: Request, payload: dict):
     finally:
         connection.commit()
         connection.close()
+
+
+@router.get("/internal/ai/status")
+def internal_ai_status(request: Request):
+    _identity, connection, school, _access = ll.require_ai_access(request)
+    try:
+        return ll.model_status(school["id"])
+    finally:
+        connection.close()
+
+
+@router.post("/internal/ai/infer")
+def internal_ai_infer(request: Request, payload: dict):
+    # The same authenticated, school-filtered pipeline is used internally; the
+    # client cannot supply source documents or model weights to this endpoint.
+    return chat(request, payload)
 
 
 @router.get("/ai/progress")

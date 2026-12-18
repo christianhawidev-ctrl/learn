@@ -16,14 +16,14 @@ The anatomical Brain Lab implementation is present and the current frontend/back
 - `.venv/bin/python tests/model_contract.py` — **PASS: 86 GLB nodes; all 10 required structure groups mapped; license metadata present**.
 - `public/models/brain.glb` — 1,661,268 bytes; SHA-256 `c2cb042aecd2db758996680dab7449ab695287d23903ea823485fb945cc603e6`.
 - Attribution and license files are present at `public/models/ATTRIBUTION.md`, `public/models/BodyParts3D-LICENSE.txt`, and `public/models/model-manifest.json`.
-- `PYTHONPATH=aurascan .venv/bin/python tests/learn_live_acceptance.py` — **PASS: 73 focused Brain Lab/AI acceptance checks**.
+- `PYTHONPATH=aurascan .venv/bin/python tests/learn_live_acceptance.py` — **PASS: 76 focused Brain Lab/AI acceptance checks**.
   - A correct answer with a forged client score of `0` is stored as `1/1`.
   - An incorrect answer with a forged client score of `1` is stored as `0/1`.
   - Brain assignment completion uses the same server-side answer scoring.
   - Pending/quarantine material is not visible or retrievable; approved class material remains class-scoped.
   - Private notes and academic records do not enter AI retrieval; cross-school requests are denied.
 - Current combined-preview headless Chromium checks — **PASS**:
-  - AI blocked screen and `503 BLOCKED` response.
+  - LOCAL KNOWLEDGE MODE response with authorized sources; no fabricated generative answer.
   - Brain Lab WebGL canvas rendered at `644x480`; viewer, reset, reduced detail, selection, hide/reveal, guided tour, lesson, quiz, and progress interactions passed.
   - Administration screen loaded without page errors.
 - PWA check — **PASS**: service worker control, `learnlive-shell-v4` cache, Brain Lab and Private AI manifest shortcuts, explicit offline fallback, and network-only private API behavior.

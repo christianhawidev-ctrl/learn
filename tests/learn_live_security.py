@@ -42,6 +42,8 @@ with TestClient(core.app) as c:
  # Initialize each identity's protected access row, then grant through admin API.
  for token in (at,ast1,ast2,ap1,ap2,bt): js('GET','/api/learn-live/documents',token)
  js('GET','/api/learn-live/admin/config',a); js('GET','/api/learn-live/admin/config',b)
+ for token,subjects in [(a,['Biology','Mathematics']),(b,['Biology'])]:
+  for subject in subjects: js('POST','/api/learn-live/admin/subjects',token,json={'name':subject})
  for school,uid,role,classes in [(a,teacher['id'],'teacher',[a1]),(a,s1['id'],'student',[a1]),(a,s2['id'],'student',[a2]),(a,p1['id'],'parent',[a1]),(a,p2['id'],'parent',[]),(b,bs['id'],'student',[b1])]:
   js('PATCH',f"/api/learn-live/admin/access/school-hub:{uid}",school,json={'approved':True,'role':role,'class_ids':classes})
  # Public content and authentication boundary.
@@ -58,9 +60,9 @@ with TestClient(core.app) as c:
  assert req('GET',f'/api/learn-live/documents/{did}/download',ast1).content.startswith(b'Photosynthesis')
  req('GET',f'/api/learn-live/documents/{did}/download',ast2,e=403)
  req('GET',f'/api/learn-live/documents/{did}/download',bt,e=404)
- blocked=js('POST','/api/learn-live/ai/chat',ast1,e=503,json={'question':'Explain photosynthesis','subject':'Biology'})
- assert blocked['status']=='BLOCKED' and blocked['sources'][0]['document_id']==did
- conversation_id=blocked['conversation_id']
+ knowledge=js('POST','/api/learn-live/ai/chat',ast1,json={'question':'Explain photosynthesis','subject':'Biology'})
+ assert knowledge['status']=='LOCAL_KNOWLEDGE_MODE' and knowledge['sources'][0]['document_id']==did
+ conversation_id=knowledge['conversation_id']
  req('GET',f'/api/learn-live/ai/conversations/{conversation_id}',ast2,e=404)
  no_source=js('POST','/api/learn-live/ai/chat',ast2,e=422,json={'question':'Explain photosynthesis','subject':'Biology'})
  assert no_source['error']=='INSUFFICIENT_SOURCES'
@@ -74,8 +76,8 @@ with TestClient(core.app) as c:
  req('GET',f'/api/learn-live/documents/{pid}',a,e=403)
  req('GET',f'/api/learn-live/documents/{pid}',ast2,e=403)
  assert pid not in [d['id'] for d in js('GET','/api/learn-live/documents',a)['documents']]
- private_ai=js('POST','/api/learn-live/ai/chat',ast1,e=400,json={'question':'Zygoteprivateunique','subject':'General'})
- assert private_ai['error']=='OUTSIDE_SCOPE'
+ private_ai=js('POST','/api/learn-live/ai/chat',ast1,e=422,json={'question':'Zygoteprivateunique','subject':'General'})
+ assert private_ai['error']=='INSUFFICIENT_SOURCES' and not private_ai.get('sources')
  # Explicit submission enables administrator review; class sharing remains scoped.
  js('POST',f'/api/learn-live/documents/{pid}/submit-share',ast1)
  assert js('GET',f'/api/learn-live/documents/{pid}',a)['document']['share_requested']==1

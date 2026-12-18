@@ -13,8 +13,6 @@ ROOT = Path(tempfile.mkdtemp(prefix="ll-acceptance-"))
 os.environ["AURASCAN_DATA"] = str(ROOT / "aura")
 os.environ["LEARNLIVE_DATA"] = str(ROOT / "learn-live")
 os.environ["SCHOOL_HUB_RATE_LIMIT"] = "1000"
-os.environ.pop("LEARNLIVE_MODEL_COMMAND", None)
-os.environ.pop("LEARNLIVE_MODEL_WEIGHTS", None)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "aurascan"))
 
 from fastapi.testclient import TestClient
@@ -89,6 +87,11 @@ with TestClient(core.app) as client:
         json_request("GET", "/api/learn-live/documents", token)
     json_request("GET", "/api/learn-live/admin/config", alpha)
     json_request("GET", "/api/learn-live/admin/config", beta)
+    # New schools receive their curriculum explicitly; no fixed subject list is
+    # silently assumed by the test or by the application.
+    for token, subjects in ((alpha, ["Biology", "Mathematics"]), (beta, ["Biology"])):
+        for subject in subjects:
+            json_request("POST", "/api/learn-live/admin/subjects", token, json={"name": subject})
     for token, user, role, classes in (
         (alpha, teacher, "teacher", [class_a]),
         (alpha, student, "student", [class_a]),
@@ -152,7 +155,7 @@ with TestClient(core.app) as client:
     check(uploaded["document"]["status"] == "PENDING_REVIEW", "new library material skipped review")
     with ll.db() as connection:
         quarantined = connection.execute("SELECT storage_area,status FROM ll_documents WHERE id=?", (document_id,)).fetchone()
-        check(quarantined is not None and quarantined["storage_area"] == "quarantine" and quarantined["status"] == "PENDING_REVIEW", "library material left quarantine before approval")
+        check(quarantined is not None and quarantined["storage_area"] == "teacher-review" and quarantined["status"] == "PENDING_REVIEW", "pending library material was not separated into teacher review")
     check(document_id not in [d["id"] for d in json_request("GET", "/api/learn-live/documents", student_token)["documents"]], "pending material became visible")
     request("GET", f"/api/learn-live/documents/{document_id}", student_token, expected=403)
     json_request("POST", f"/api/learn-live/documents/{document_id}/review", alpha, json={
@@ -161,10 +164,11 @@ with TestClient(core.app) as client:
     check(request("GET", f"/api/learn-live/documents/{document_id}/download", student_token).content.startswith(b"Photosynthesis"), "approved class material was not readable")
     request("GET", f"/api/learn-live/documents/{document_id}/download", other_token, expected=403)
     request("GET", f"/api/learn-live/documents/{document_id}/download", beta_token, expected=404)
-    blocked = json_request("POST", "/api/learn-live/ai/chat", student_token, expected=503, json={
+    knowledge = json_request("POST", "/api/learn-live/ai/chat", student_token, json={
         "question": "Explain photosynthesis", "subject": "Biology",
     })
-    check(blocked["status"] == "BLOCKED" and blocked["sources"][0]["document_id"] == document_id, "blocked inference was not reported honestly")
+    check(knowledge["status"] == "LOCAL_KNOWLEDGE_MODE" and knowledge["sources"][0]["document_id"] == document_id,
+          "local knowledge fallback did not return authorized passages")
 
     # Private notes remain owner-only and are never retrieval sources.
     note = json_request("POST", "/api/learn-live/documents", student_token, expected=201, data={
@@ -176,10 +180,10 @@ with TestClient(core.app) as client:
     request("GET", f"/api/learn-live/documents/{note_id}", alpha, expected=403)
     request("GET", f"/api/learn-live/documents/{note_id}", other_token, expected=403)
     request("GET", f"/api/learn-live/documents/{note_id}", beta_token, expected=404)
-    private_chat = json_request("POST", "/api/learn-live/ai/chat", student_token, expected=400, json={
+    private_chat = json_request("POST", "/api/learn-live/ai/chat", student_token, expected=422, json={
         "question": "PRIVATE_ACCEPTANCE_NOTE_ONLY", "subject": "General",
     })
-    check(private_chat["error"] == "OUTSIDE_SCOPE", "private note entered AI retrieval")
+    check(private_chat["error"] == "INSUFFICIENT_SOURCES" and not private_chat.get("sources"), "private note entered AI retrieval")
 
     # Academic records can be approved for record keeping, but are never AI knowledge.
     academic = json_request("POST", "/api/learn-live/documents", alpha, expected=201, data={
@@ -195,8 +199,8 @@ with TestClient(core.app) as client:
     })
     check(academic_chat["error"] == "INSUFFICIENT_SOURCES" and not academic_chat.get("sources"), "academic record entered AI retrieval")
 
-    # With no approved local model configured, inference is blocked before any
-    # subprocess/provider call.  The legacy AuraScan provider path is trapped too.
+    # With no approved production model, the local knowledge fallback is used;
+    # no inference subprocess or external provider call is permitted.
     provider_calls = []
     def forbidden_provider(*args, **kwargs):
         provider_calls.append((args, kwargs))
@@ -222,10 +226,10 @@ with TestClient(core.app) as client:
         raise AssertionError("unconfigured inference subprocess was invoked")
     ll.subprocess.run = forbidden_subprocess
     try:
-        unconfigured = json_request("POST", "/api/learn-live/ai/chat", student_token, expected=503, json={
+        unconfigured = json_request("POST", "/api/learn-live/ai/chat", student_token, json={
             "question": "Explain photosynthesis", "subject": "Biology",
         })
-        check(unconfigured["status"] == "BLOCKED", "unconfigured inference did not report BLOCKED")
+        check(unconfigured["status"] == "LOCAL_KNOWLEDGE_MODE", "knowledge fallback was not used without a production model")
         check(not subprocess_calls, "inference subprocess ran without an approved local model")
     finally:
         ll.subprocess.run = original_run

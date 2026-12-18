@@ -1174,7 +1174,7 @@ def _exam_row(c, user: dict, exam_id: int):
 
 def _submission_access(c, user: dict, submission_id: int):
     row = c.execute(
-        """SELECT s.*, a.class_id, a.teacher_id, a.title, a.max_points, a.school_id AS assignment_school_id
+        """SELECT s.*, a.class_id, a.teacher_id, a.title, a.subject, a.max_points, a.school_id AS assignment_school_id
            FROM sh_submissions s JOIN sh_assignments a ON a.id=s.assignment_id WHERE s.id=?""",
         (submission_id,),
     ).fetchone()
@@ -2739,11 +2739,13 @@ def grade_submission(sid: int, payload: dict = Body(...), user=Depends(school_us
     # store.  This is not a shared knowledge document and never changes a grade.
     try:
         from app import learn_live_core as _learn_live_core
-        _learn_live_core.record_school_hub_grade(
+        recorded = _learn_live_core.record_school_hub_grade(
             user["school_id"], s["student_id"],
-            {"id": s["assignment_id"], "title": s["title"], "class_id": s["class_id"]},
+            {"id": s["assignment_id"], "title": s["title"], "class_id": s["class_id"], "subject": s["subject"]},
             grade, feedback, user["id"],
         )
+        if not recorded:
+            print("LearnLive academic feedback was not recorded: integration returned failure")
     except Exception as error:
         # Grading remains available if the optional learning store is offline;
         # the failure is visible to operators rather than silently claiming a

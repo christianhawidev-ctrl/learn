@@ -1,0 +1,6 @@
+# Optional private generative development track.
+# Extractive LOCAL KNOWLEDGE MODE works without PyTorch.
+# Install a PyTorch build appropriate for the operator's CPU/CUDA platform.
+# Package provisioning is the only network step for this optional engine;
+# inference and training do not contact an AI provider.
+torch>=2.2

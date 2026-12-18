@@ -26,6 +26,7 @@ with TestClient(core.app) as c:
  ast=js('POST','/api/school-hub/login',json={'school_slug':'alpha','username':'student','password':'password123'})['token']
  print('structures',js('GET','/api/learn-live/brain/structures')['model_available'])
  print('admin config',js('GET','/api/learn-live/admin/config',a)['school'])
+ js('POST','/api/learn-live/admin/subjects',a,json={'name':'Biology'})
  # approve admin and teacher through API
  admin_id='school-hub:'+str(d['user']['id'])
  js('PATCH','/api/learn-live/admin/access/'+admin_id,a,json={'approved':True,'role':'school_admin'})
@@ -38,7 +39,9 @@ with TestClient(core.app) as c:
  up=js('POST','/api/learn-live/documents',at,e=201,data={'area':'library','subject':'Biology','class_ids':str(cl)},files={'file':('cells.txt',b'Photosynthesis is the process cells use to convert light energy into chemical energy.','text/plain')})
  did=up['document']['id']; print('uploaded',up)
  js('POST',f'/api/learn-live/documents/{did}/review',a,json={'decision':'APPROVED_CLASS','class_ids':[cl],'subject':'Biology'})
- print('chat blocked',js('POST','/api/learn-live/ai/chat',at,e=503,json={'question':'Explain photosynthesis','subject':'Biology'}))
+ knowledge=js('POST','/api/learn-live/ai/chat',at,json={'question':'Explain photosynthesis','subject':'Biology'})
+ print('chat fallback',knowledge['status'])
+ assert knowledge['status']=='LOCAL_KNOWLEDGE_MODE' and knowledge['sources']
  print('outside',js('POST','/api/learn-live/ai/chat',at,e=400,json={'question':'Tell me a joke'}))
  print('progress',js('POST','/api/learn-live/brain/progress',ast,json={'structure_id':'hippocampus','activity_type':'quiz','answer_index':0}))
  print('all good',root)
