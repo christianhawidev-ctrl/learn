@@ -237,6 +237,24 @@ with TestClient(core.app) as client:
     assert notif_count('New submission: Text-only notify cycle')==0
     js('POST','/api/school-hub/submissions',ast1,json={'assignment_id':qt,'content':'plain text work'})
     assert notif_count('New submission: Text-only notify cycle')==2  # immediate, one per teacher
+    # A sealing failure during upload must leave no orphan file in quarantine
+    # and no database row (encrypt-before-validate cleanup path).
+    qf=js('POST','/api/school-hub/assignments',at,json={'class_id':ca,'title':'Seal failure cycle','due_date':'2999-09-01','max_points':10})['id']
+    from app import learn_live_core as _llc
+    _orig_seal=_llc.seal
+    def _seal_boom(data):
+        from fastapi import HTTPException
+        raise HTTPException(500, 'simulated vault failure')
+    _llc.seal=_seal_boom
+    files_before=len([p for p in sh.UPLOAD_DIR.iterdir() if p.is_file()])
+    try:
+        req('POST','/api/school-hub/submissions',ast1,expected=500,json={'assignment_id':qf,'content':'will fail','file_name':'boom.txt','file_base64':base64.b64encode(b'boom bytes').decode(),'content_type':'text/plain'})
+    finally:
+        _llc.seal=_orig_seal
+    files_after=len([p for p in sh.UPLOAD_DIR.iterdir() if p.is_file()])
+    assert files_after==files_before, f'seal failure must not leave an orphan file ({files_before} -> {files_after})'
+    with core.db() as dc:
+        assert dc.execute("SELECT COUNT(*) AS n FROM sh_submissions WHERE assignment_id=?",(qf,)).fetchone()['n']==0, 'seal failure must not persist a row'
     # A failed notification rolls the approval back and leaves it retryable.
     qr=js('POST','/api/school-hub/assignments',at,json={'class_id':ca,'title':'Retry notify cycle','due_date':'2999-08-01','max_points':10})['id']
     rsub=js('POST','/api/school-hub/submissions',ast1,json={'assignment_id':qr,'content':'retry me','file_name':'retry.txt','file_base64':base64.b64encode(b'retry file bytes').decode(),'content_type':'text/plain'})

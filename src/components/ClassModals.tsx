@@ -26,7 +26,7 @@ function ModalShell({ onClose, children, maxW = 'max-w-lg' }: any) {
       >
         <motion.div
           onClick={(e: any) => e.stopPropagation()}
-          className={`bg-white rounded-3xl w-full ${maxW} p-6 shadow-2xl`}
+          className={`bg-white rounded-3xl w-full ${maxW} max-h-[85vh] overflow-y-auto p-6 shadow-2xl`}
           initial={{ opacity: 0, scale: 0.92, y: 16 }}
           animate={{ opacity: 1, scale: 1, y: 0 }}
           exit={{ opacity: 0, scale: 0.95, y: 8 }}

@@ -2715,9 +2715,11 @@ def create_submission(payload: dict = Body(...), user=Depends(school_user)):
                 stored = f"{user['school_id']}-{secrets.token_hex(16)}{ext}.enc"
                 path = UPLOAD_DIR / stored
                 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                # Register the file for cleanup BEFORE any write can fail, so a
+                # seal/validation error never leaves an orphan in quarantine.
+                new_file = path
                 with os.fdopen(fd, "wb") as handle:
                     handle.write(ll.seal(raw))
-                new_file = path
                 content_type = _safe_upload(raw, ext, str(payload.get("content_type") or ""))
             if old:
                 # The latest version already represents the previous submitted
