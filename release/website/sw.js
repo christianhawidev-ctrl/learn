@@ -1,14 +1,14 @@
 /* ELIMUVEX (LearnLive module) app-shell worker. API and identity traffic is always network-only. */
-const VERSION = 'learnlive-shell-v5';
+const VERSION = 'learnlive-shell-v6';
 const BASE = self.registration.scope;
 const BASE_PATH = new URL(BASE).pathname;
-const SHELL = [BASE, BASE + 'index.html', BASE + 'manifest.webmanifest', BASE + 'icons/icon-192.png', BASE + 'icons/icon-512.png', BASE + 'favicon.svg'];
+const SHELL = [BASE, BASE + 'index.html', BASE + 'manifest.webmanifest', BASE + 'icons/icon-192.png', BASE + 'icons/icon-512.png', BASE + 'favicon.svg', BASE + 'favicon.ico', BASE + 'apple-touch-icon.png', BASE + 'branding/elimuvex-logo.png', BASE + 'branding/elimuvex-app-icon.png'];
 const OFFLINE = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ELIMUVEX · offline</title><body style="margin:0;min-height:100vh;display:grid;place-items:center;font-family:system-ui,sans-serif;background:#f6f7fb;color:#172033;text-align:center;padding:24px"><main><h1>You are offline</h1><p style="color:#667085;max-width:460px;line-height:1.6">Reconnect to synchronize. Private classes and records are not cached. Nothing has been marked as submitted or saved.</p></main></body></html>`;
 
 function isLocalAsset(url) {
   return url.origin === location.origin && url.pathname.startsWith(BASE_PATH) &&
-    (url.pathname.includes('/assets/') || url.pathname.includes('/icons/') || url.pathname.includes('/models/') ||
-     url.pathname.endsWith('.svg') || url.pathname.endsWith('.webmanifest'));
+    (url.pathname.includes('/assets/') || url.pathname.includes('/icons/') || url.pathname.includes('/models/') || url.pathname.includes('/branding/') ||
+     url.pathname.endsWith('.svg') || url.pathname.endsWith('.ico') || url.pathname.endsWith('.webmanifest'));
 }
 
 async function precache() {

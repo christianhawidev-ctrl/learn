@@ -167,7 +167,8 @@ function renderAuth(message = '') {
   if (recovery) return renderRecovery(decodeURIComponent(recovery[1]));
   state.data = null;
   app.innerHTML = `<div class="auth-page"><div class="auth-wrap">
-    <div class="auth-brand"><div class="brand-mark">E</div><div><h1>ELIMUVEX Campus</h1><p>Learning, attendance and school life — together</p></div></div>
+    <img src="/static/elimuvex-logo.png" alt="ELIMUVEX — Schools, Colleges and University Campuses" style="display:block;width:min(360px,100%);margin:0 0 24px">
+    <div class="auth-brand"><div class="brand-mark" style="background:#fff;padding:3px;overflow:hidden"><img src="/static/icons/icon-192.png" alt="ELIMUVEX" style="width:100%;height:100%;object-fit:cover;display:block;border-radius:11px"></div><div><h1>ELIMUVEX Campus</h1><p>Learning, attendance and school life — together</p></div></div>
     <div class="auth-grid">
       <section class="auth-card"><h2>Sign in</h2><p class="muted">Use the account given by your school.</p>
         <form id="login-form">
@@ -347,7 +348,7 @@ function renderShell() {
   const d = state.data, me = d.me, items = navItems();
   if (!items.some(x => x[0] === state.page)) state.page = 'dashboard';
   const unread = d.notifications.filter(n => !n.read_at).length;
-  app.innerHTML = `<header class="topbar"><div class="topbar-brand"><div class="brand-mark">E</div><div><b>${esc(d.school.name)}</b><small>ELIMUVEX Campus · ${esc(d.school.slug)}</small></div></div><div class="topbar-actions"><span class="role-pill">${esc(me.position || me.role_label || ROLE_LABELS[me.role])}</span><span class="badge blue">${unread} new</span><button class="btn small" id="queue-chip" data-action="queue-status" style="display:none" title="Offline changes pending — click to review"></button><button class="btn small" data-action="logout">Log out</button></div></header>
+  app.innerHTML = `<header class="topbar"><div class="topbar-brand"><div class="brand-mark" style="background:#fff;padding:3px;overflow:hidden"><img src="/static/icons/icon-192.png" alt="ELIMUVEX" style="width:100%;height:100%;object-fit:cover;display:block;border-radius:9px"></div><div><b>${esc(d.school.name)}</b><small>ELIMUVEX Campus · ${esc(d.school.slug)}</small></div></div><div class="topbar-actions"><span class="role-pill">${esc(me.position || me.role_label || ROLE_LABELS[me.role])}</span><span class="badge blue">${unread} new</span><button class="btn small" id="queue-chip" data-action="queue-status" style="display:none" title="Offline changes pending — click to review"></button><button class="btn small" data-action="logout">Log out</button></div></header>
     <div class="shell"><aside class="sidebar">${items.map(([id,label,icon]) => `<button class="nav-button ${state.page === id || (state.page === 'assignment-detail' && id === 'assignments') || (state.page === 'group-detail' && id === 'groups') ? 'active' : ''}" data-page="${id}"><span class="nav-icon">${icon}</span>${esc(label)}</button>`).join('')}<div class="sidebar-foot"><a href="/">ELIMUVEX Vision</a><br><a href="/learnlive/" data-action="bridge-learning">ELIMUVEX Learning</a><br><button class="linklike" data-action="link-status-learning" style="background:none;border:0;padding:0;color:inherit;font:inherit;cursor:pointer;text-decoration:underline">Learning link status</button></div></aside><main class="content" id="content"></main></div>`;
   renderPage();
 }
