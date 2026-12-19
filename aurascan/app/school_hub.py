@@ -1549,13 +1549,21 @@ def me(user=Depends(school_user)):
 # ---------------------------------------------------------------------------
 # Cross-system identity (ELIMUVEX Campus <-> ELIMUVEX Learning).
 #
-# A signed-in school user asks for a single-use, short-lived sign-in grant;
-# the browser carries it to /learnlive/?bridge=…, where the LearnLive server
-# redeems it, resolves the matching Supabase account by email, optionally
-# records the link in sh_identity_links, and hands back a one-time magic-link
-# token the SPA exchanges for a normal session.  NO passwords, NO Supabase
-# keys and NO long-lived cross-system tokens are ever stored here.  All new
-# tables are additive (CREATE TABLE IF NOT EXISTS) and reversible.
+# LINKING is two-sided and explicit (never by unverified email alone):
+#   1. Learning user (Supabase session, email CONFIRMED) asks the LearnLive
+#      server for a single-use pairing code (POST /api/auth pair-start).
+#   2. The same human signs in here and submits the code; this server calls
+#      the LearnLive server (pair-accept) which proves this hub session by
+#      calling back GET /me with the caller's token, then returns the
+#      verified Learning identity, which we store in sh_identity_links.
+#
+# SIGN-IN (bridge): the browser carries a single-use, 2-minute signed grant
+# to /learnlive/?bridge=…; the LearnLive server redeems it and, ONLY for an
+# already-linked account, hands back a one-time magic-link token the SPA
+# exchanges for a normal session.  Unlinked -> needs_link (no auto-link).
+#
+# NO passwords, NO Supabase keys and NO long-lived cross-system tokens are
+# ever stored here.  All tables are additive and reversible.
 # ---------------------------------------------------------------------------
 _BRIDGE_TTL = 120  # seconds a grant / bind token stays valid
 _BRIDGE_RATE: dict = {}
@@ -1666,12 +1674,6 @@ def consume_grant(request: Request, payload: dict = Body(...)):
             "SELECT * FROM sh_identity_links WHERE school_id=? AND sh_user_id=? AND unlinked_at IS NULL",
             (user["school_id"], user["id"]),
         ).fetchone()
-        bind_jti = secrets.token_urlsafe(18)
-        bind_exp = time.time() + _BRIDGE_TTL
-        c.execute(
-            "INSERT INTO sh_bridge_grants(jti,user_id,school_id,purpose,expires_at,created_at) VALUES(?,?,?,?,?,?)",
-            (bind_jti, user["id"], user["school_id"], "bind", bind_exp, core.now_iso()),
-        )
         _audit(c, {"school_id": user["school_id"], "id": user["id"]}, "Bridge sign-in grant consumed", "")
     return {
         "identity": {
@@ -1682,39 +1684,51 @@ def consume_grant(request: Request, payload: dict = Body(...)):
             "school_name": school["name"] if school else "",
         },
         "linked_ll_user_id": link["ll_user_id"] if link else None,
-        "bind_token": _bridge_sign({"v": 1, "typ": "bind", "uid": user["id"], "sid": user["school_id"],
-                                   "exp": int(bind_exp), "jti": bind_jti}),
     }
 
 
-@router.post("/identity/bind")
-def bind_identity(payload: dict = Body(...)):
-    """Record the link: the Learning account's email MUST equal this school account's email."""
-    p = _bridge_verify(str(payload.get("bind_token") or ""))
-    if not p or p.get("typ") != "bind":
-        raise HTTPException(400, "Invalid or expired link token")
-    ll_user_id = str(payload.get("ll_user_id") or "").strip().lower()
-    ll_email = str(payload.get("ll_email") or "").strip().lower()
+@router.post("/identity/pair-with-learning")
+def pair_with_learning(request: Request, payload: dict = Body(...), user: dict = Depends(school_user)):
+    """Two-sided pairing: Learning issued a code to a CONFIRMED account; this
+    signed-in hub user redeems it.  The LearnLive server validates the code
+    AND proves this hub session by calling back GET /me with our token, so a
+    link is only ever created from two independently authenticated sessions."""
+    if not _rate_ok("pair", f"{user['school_id']}:{user['id']}", 5):
+        raise HTTPException(429, "Too many pairing attempts — wait a minute")
+    code = str(payload.get("code") or "").strip().upper()
+    if not re.fullmatch(r"[A-Z2-9]{8}", code):
+        raise HTTPException(400, "Enter the 8-character code shown in ELIMUVEX Learning")
+    learn_url = (os.environ.get("LEARNLIVE_INTERNAL_URL") or "http://127.0.0.1:3000").rstrip("/")
+    hub_token = _request_token(request)
+    try:
+        import urllib.error
+        import urllib.request
+        body = json.dumps({"action": "pair-accept", "code": code, "hub_token": hub_token}).encode()
+        req = urllib.request.Request(
+            f"{learn_url}/api/auth", data=body,
+            headers={"content-type": "application/json"}, method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            result = json.loads(resp.read().decode() or "{}")
+            status = resp.status
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = json.loads(e.read().decode() or "{}").get("error", "")
+        except Exception:
+            pass
+        raise HTTPException(400, detail or "Pairing failed — check the code and try again")
+    except Exception:
+        raise HTTPException(502, "ELIMUVEX Learning server is not reachable for pairing")
+    if status != 200 or not result.get("ok"):
+        raise HTTPException(400, str(result.get("error") or "Pairing failed"))
+    if result.get("hub_user_id") != user["id"] or result.get("hub_school_id") != user["school_id"]:
+        raise HTTPException(400, "Pairing session mismatch — try again")
+    ll_user_id = str(result.get("ll_user_id") or "").strip().lower()
+    ll_email = str(result.get("ll_email") or "").strip().lower()
     if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", ll_user_id):
-        raise HTTPException(400, "Invalid learning account id")
-    if "@" not in ll_email:
-        raise HTTPException(400, "A valid email is required to link accounts")
-    jti = str(p.get("jti") or "")
+        raise HTTPException(400, "Pairing returned an invalid learning account")
     with core.db() as c:
-        row = c.execute("SELECT * FROM sh_bridge_grants WHERE jti=?", (jti,)).fetchone()
-        if not row or row["used_at"] or row["expires_at"] < time.time():
-            raise HTTPException(400, "Link token expired")
-        if row["user_id"] != p.get("uid") or row["purpose"] != "bind":
-            raise HTTPException(400, "Invalid or expired link token")
-        user = c.execute(
-            "SELECT * FROM sh_users WHERE id=? AND school_id=? AND active=1",
-            (row["user_id"], row["school_id"]),
-        ).fetchone()
-        if not user:
-            raise HTTPException(400, "This school account is no longer active")
-        if (user["email"] or "").strip().lower() != ll_email:
-            raise HTTPException(403, "The learning account email must match this school account's email")
-        c.execute("UPDATE sh_bridge_grants SET used_at=? WHERE jti=?", (core.now_iso(), jti))
         now = core.now_iso()
         # One Learning account may be linked to only one active profile per school.
         c.execute(
@@ -1730,8 +1744,8 @@ def bind_identity(payload: dict = Body(...)):
             (user["school_id"], user["id"], ll_user_id, ll_email, now),
         )
         _audit(c, {"school_id": user["school_id"], "id": user["id"]},
-               "ELIMUVEX Learning account linked", ll_email)
-    return {"linked": True}
+               "ELIMUVEX Learning account paired", ll_email)
+    return {"linked": True, "ll_email": ll_email}
 
 
 @router.get("/identity/link-status")

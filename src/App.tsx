@@ -62,9 +62,10 @@ function BridgeSignIn() {
           const { error } = await supabase.auth.verifyOtp({ token_hash: d.token_hash, type: 'magiclink' } as any);
           if (error) throw error;
           nav('/dashboard', { replace: true });
-        } else if (d?.needs_account) {
-          if (d.email) sessionStorage.setItem('elimuvex_bridge_email', d.email);
-          nav('/signup', { replace: true });
+        } else if (d?.needs_link) {
+          sessionStorage.setItem('elimuvex_bridge_msg',
+            `Signed in to ${d?.identity?.school_name || 'your school'} as ${d?.identity?.role_label || 'staff'}. To finish, sign in here and link your accounts once: Profile → ELIMUVEX Campus link → Get pairing code.`);
+          nav('/login', { replace: true });
         } else {
           throw new Error('Sign-in link failed');
         }

@@ -650,8 +650,16 @@ async function handleAction(action, data) {
       const s = await api('/identity/link-status');
       showModal('ELIMUVEX Learning link', s.linked
           ? `<div class="modal-body"><p class="muted">Connected to learning account <b>${esc(s.ll_email || s.ll_user_id)}</b> since ${esc(s.linked_at || '')}.</p><div class="form-actions"><button class="btn" data-action="unlink-learning">Unlink</button><button class="btn primary" data-close-modal>Done</button></div></div>`
-          : `<div class="modal-body"><p class="muted">Not connected yet. Open ELIMUVEX Learning from the sidebar while signed in here — the first sign-in links the two accounts automatically when the emails match.</p><div class="form-actions"><button class="btn primary" data-close-modal>Got it</button></div></div>`);
+          : `<div class="modal-body"><p class="muted">Not connected yet. In ELIMUVEX Learning open <b>Profile → ELIMUVEX Campus link → Get pairing code</b>, then enter the 8-character code here within 5 minutes. Both accounts must be signed in — linking never happens from an email alone.</p><div class="field"><label>Pairing code</label><input id="pair-code" maxlength="8" placeholder="e.g. K7QM2XPD" autocomplete="off" style="text-transform:uppercase;letter-spacing:0.2em;font-weight:700"></div><div class="form-actions"><button class="btn primary" data-action="pair-learning">Link accounts</button><button class="btn" data-close-modal>Cancel</button></div></div>`);
     } catch (e) { toast(e.message, 'error'); }
+    return;
+  }
+  if (action === 'pair-learning') {
+    const input = document.getElementById('pair-code');
+    const code = String(input?.value || '').trim().toUpperCase();
+    if (!/^[A-Z2-9]{8}$/.test(code)) { toast('Enter the 8-character code shown in ELIMUVEX Learning', 'error'); return; }
+    const r = await api('/identity/pair-with-learning', { method: 'POST', body: { code } });
+    if (r.linked) { toast(`Accounts linked — ${r.ll_email || 'Learning account'} connected`); closeModal(); }
     return;
   }
   if (action === 'unlink-learning') {

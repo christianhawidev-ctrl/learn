@@ -1,6 +1,8 @@
-// Offline test driver for api/auth.js (ELIMUVEX Campus->Learning bridge).
-// Spins up a mock School Hub and a mock Supabase (GoTrue + PostgREST) on
-// loopback, then exercises the real handler with fake req/res objects.
+// Offline test driver for api/auth.js (ELIMUVEX Campus<->Learning identity v2).
+// Mock School Hub (incl. GET /me session proof) + mock Supabase (GoTrue user,
+// admin getUserById/generateLink, PostgREST profiles) on loopback; exercises
+// the real handler: pairing (two-sided, confirmed email only) + bridge
+// (linked accounts only, no auto-link).
 // Run: node tests/helpers/bridge_node_driver.mjs   (exit 0 = all PASS)
 import http from 'node:http';
 
@@ -20,47 +22,57 @@ function json(res, code, obj) {
 }
 
 // ---- mock School Hub -------------------------------------------------------
-const hubState = { binds: [], consume: { status: 200, body: null } };
+const hubState = { meTokens: {}, consumeBody: null, consumeStatus: 200 };
 const hub = http.createServer((req, res) => {
   let raw = '';
   req.on('data', (c) => (raw += c));
   req.on('end', () => {
-    const body = raw ? JSON.parse(raw) : {};
+    if (req.url === '/api/school-hub/me') {
+      const tok = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+      const ident = hubState.meTokens[tok];
+      if (!ident) return json(res, 401, { detail: 'Please sign in to the school portal' });
+      return json(res, 200, { user: ident, school: { id: ident.school_id, name: 'Mock School', slug: 'mock' } });
+    }
     if (req.url === '/api/school-hub/identity/consume-grant') {
+      const body = raw ? JSON.parse(raw) : {};
       if (body.grant === 'bad-grant') return json(res, 400, { detail: 'Invalid or expired sign-in link' });
       if (body.grant === 'rate-grant') return json(res, 429, { detail: 'Too many attempts' });
-      return json(res, hubState.consume.status, hubState.consume.body);
-    }
-    if (req.url === '/api/school-hub/identity/bind') {
-      hubState.binds.push(body);
-      if (body.bind_token === 'mismatch') return json(res, 403, { detail: 'email mismatch' });
-      return json(res, 200, { linked: true });
+      return json(res, hubState.consumeStatus, hubState.consumeBody);
     }
     json(res, 404, { detail: 'not found' });
   });
 });
 
-// ---- mock Supabase (GoTrue admin + PostgREST profiles) ---------------------
-const sbState = { users: {}, profiles: [], generateLinkCalls: 0 };
+// ---- mock Supabase ---------------------------------------------------------
+const sbState = {
+  usersById: {},           // id -> {id,email,email_confirmed_at}
+  tokens: {},              // bearer token -> user object for auth.getUser
+  generateLinkCalls: 0,
+  profileFetches: 0,
+};
 const sb = http.createServer((req, res) => {
   let raw = '';
   req.on('data', (c) => (raw += c));
   req.on('end', () => {
     const u = new URL(req.url, 'http://x');
-    // GET /auth/v1/admin/users/<id>
+    // GET /auth/v1/user  (auth.getUser(token))
+    if (u.pathname === '/auth/v1/user') {
+      const tok = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+      const user = sbState.tokens[tok];
+      if (!user) return json(res, 401, { code: 401, msg: 'invalid token', error_description: 'invalid token' });
+      return json(res, 200, user);
+    }
     const mAdmin = u.pathname.match(/^\/auth\/v1\/admin\/users\/(.+)$/);
     if (mAdmin) {
-      const user = sbState.users[mAdmin[1]];
+      const user = sbState.usersById[mAdmin[1]];
       if (!user) return json(res, 404, { code: 404, msg: 'user not found' });
       return json(res, 200, { user });
     }
-    // POST /auth/v1/admin/generate_link
     if (u.pathname === '/auth/v1/admin/generate_link') {
       sbState.generateLinkCalls += 1;
       const body = raw ? JSON.parse(raw) : {};
       if (!body.email) return json(res, 400, { code: 400, msg: 'email required' });
-      // Real GoTrue returns hashed_token at the TOP level; auth-js' _generateLinkResponse
-      // then re-nests it under data.properties (what api/auth.js and api/aurascan.js read).
+      // Real GoTrue: hashed_token at TOP level; auth-js re-nests under properties.
       return json(res, 200, {
         action_link: `https://example.test/verify?token=for-${body.email}`,
         hashed_token: `hash-${body.email}`,
@@ -70,16 +82,9 @@ const sb = http.createServer((req, res) => {
         created_at: new Date().toISOString(),
       });
     }
-    // GET /rest/v1/profiles?select=...&email=eq.<v>   (maybeSingle, object accept)
     if (u.pathname === '/rest/v1/profiles') {
-      const eq = (u.searchParams.get('email') || '').replace(/^eq\./, '');
-      const row = sbState.profiles.find((p) => p.email.toLowerCase() === String(eq).toLowerCase());
-      const wantsObject = String(req.headers.accept || '').includes('vnd.pgrst.object');
-      if (wantsObject) {
-        if (row) { res.writeHead(200, { 'content-type': 'application/vnd.pgrst.object+json' }); return res.end(JSON.stringify(row)); }
-        return json(res, 406, { code: 'PGRST116', details: 'no rows', hint: null, message: 'JSON object requested, but no rows' });
-      }
-      return json(res, 200, row ? [row] : []);
+      sbState.profileFetches += 1;
+      return json(res, 200, []);
     }
     json(res, 404, { code: 404, msg: `unmocked ${req.method} ${req.url}` });
   });
@@ -93,8 +98,18 @@ process.env.SUPABASE_SERVICE_ROLE_KEY = 'sb_secret_test_driver_key_000';
 
 const { default: handler } = await import('../../api/auth.js');
 
-function fakeReq(body, ip = '9.9.9.9') {
-  return { method: 'POST', headers: { 'content-type': 'application/json', 'x-forwarded-for': ip }, body, socket: { remoteAddress: ip } };
+const LL_ID = '11111111-2222-3333-4444-555555555555';
+const HUB_USER = { id: 7, school_id: 3, role: 'teacher', full_name: 'Tina Teacher', email: 'tina@mock.school' };
+hubState.meTokens['hub-valid-token'] = HUB_USER;
+
+sbState.tokens['tok-confirmed'] = { id: LL_ID, email: 'confirmed@mock.school', email_confirmed_at: '2026-01-01T00:00:00Z', aud: 'authenticated' };
+sbState.tokens['tok-unconfirmed'] = { id: '22222222-3333-4444-5555-666666666666', email: 'pending@mock.school', email_confirmed_at: null, aud: 'authenticated' };
+sbState.usersById[LL_ID] = { id: LL_ID, email: 'confirmed@mock.school', email_confirmed_at: '2026-01-01T00:00:00Z' };
+
+function fakeReq(body, { ip = '8.8.8.8', auth } = {}) {
+  const headers = { 'content-type': 'application/json', 'x-forwarded-for': ip };
+  if (auth) headers.authorization = `Bearer ${auth}`;
+  return { method: 'POST', headers, body, socket: { remoteAddress: ip } };
 }
 function run(req) {
   return new Promise((resolve) => {
@@ -109,49 +124,60 @@ function run(req) {
   });
 }
 
-const ID = '11111111-2222-3333-4444-555555555555';
+// ------------------------------------------------------------ pair-start ----
+let r = await run(fakeReq({ action: 'pair-start' }));
+check('pair-start without session -> 401', r.status === 401, JSON.stringify(r.body));
 
-// 1) linked account path: hub says linked, GoTrue resolves email -> OTP hash
-hubState.consume.body = {
-  identity: { user_id: 1, school_id: 1, username: 'admin', full_name: 'Admin One', email: 'linked@example.com', role: 'school_admin', role_label: 'School Administrator', school_name: 'Alpha' },
-  linked_ll_user_id: ID,
-  bind_token: 'bt-1',
-};
-sbState.users[ID] = { id: ID, email: 'linked@example.com' };
-let r = await run(fakeReq({ action: 'bridge', grant: 'good-grant' }));
-check('linked path returns token_hash', r.status === 200 && r.body?.token_hash === 'hash-linked@example.com', JSON.stringify(r.body));
-check('linked path does not need bind', hubState.binds.length === 0);
+r = await run(fakeReq({ action: 'pair-start' }, { auth: 'tok-unconfirmed' }));
+check('pair-start with UNCONFIRMED email -> 403 (directive: verified email ownership)',
+  r.status === 403 && r.body?.needs_email_confirmation === true, JSON.stringify(r.body));
 
-// 2) email-match path: no link yet -> resolve by email + record bind
-hubState.consume.body = {
-  identity: { user_id: 2, school_id: 1, username: 'jane', full_name: 'Jane Doe', email: 'jane@example.com', role: 'teacher', role_label: 'Teacher', school_name: 'Alpha' },
-  linked_ll_user_id: null,
-  bind_token: 'bt-2',
+r = await run(fakeReq({ action: 'pair-start' }, { auth: 'tok-confirmed' }));
+const code = r.body?.code || '';
+check('pair-start with confirmed email -> 8-char code',
+  r.status === 200 && /^[A-HJ-NP-Z2-9]{8}$/.test(code), JSON.stringify(r.body));
+check('pair-start reports 5 minute expiry', r.body?.expires_in === 300);
+
+// ----------------------------------------------------------- pair-accept ----
+r = await run(fakeReq({ action: 'pair-accept', code: 'ZZZZZZZZ', hub_token: 'hub-valid-token' }));
+check('pair-accept unknown code -> 400', r.status === 400, JSON.stringify(r.body));
+
+r = await run(fakeReq({ action: 'pair-accept', code, hub_token: 'wrong-token' }));
+check('pair-accept proves hub session via /me (bad token -> 401)', r.status === 401, JSON.stringify(r.body));
+
+r = await run(fakeReq({ action: 'pair-accept', code, hub_token: 'hub-valid-token' }));
+check('pair-accept valid code + valid hub session -> learning identity',
+  r.status === 200 && r.body?.ok === true && r.body?.ll_user_id === LL_ID
+  && r.body?.hub_user_id === 7 && r.body?.hub_school_id === 3, JSON.stringify(r.body));
+
+r = await run(fakeReq({ action: 'pair-accept', code, hub_token: 'hub-valid-token' }));
+check('pair code is single use', r.status === 400, JSON.stringify(r.body));
+
+// ----------------------------------------------------------------- bridge ----
+hubState.consumeBody = {
+  identity: { user_id: 7, school_id: 3, username: 'tina', full_name: 'Tina Teacher', email: 'tina@mock.school', role: 'teacher', role_label: 'Teacher', school_name: 'Mock School' },
+  linked_ll_user_id: LL_ID,
 };
-sbState.users = {};
-sbState.profiles = [{ id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', email: 'jane@example.com', full_name: 'Jane Doe' }];
 r = await run(fakeReq({ action: 'bridge', grant: 'good-grant' }));
-check('email path returns token_hash', r.status === 200 && r.body?.token_hash === 'hash-jane@example.com', JSON.stringify(r.body));
-check('email path recorded the bind with matching ids',
-  hubState.binds.length === 1 && hubState.binds[0].ll_user_id === 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
-  && hubState.binds[0].ll_email === 'jane@example.com' && hubState.binds[0].bind_token === 'bt-2',
-  JSON.stringify(hubState.binds));
+check('bridge (linked) returns token_hash', r.status === 200 && r.body?.token_hash === `hash-confirmed@mock.school`, JSON.stringify(r.body));
 
-// 3) no matching Learning account -> needs_account
-hubState.consume.body = {
-  identity: { user_id: 3, school_id: 1, username: 'bob', full_name: 'Bob B', email: 'bob@example.com', role: 'student', role_label: 'Student', school_name: 'Alpha' },
+const genCallsBefore = sbState.generateLinkCalls;
+const profileFetchesBefore = sbState.profileFetches;
+hubState.consumeBody = {
+  identity: { user_id: 8, school_id: 3, username: 'sam', full_name: 'Sam Student', email: 'sam@mock.school', role: 'student', role_label: 'Student', school_name: 'Mock School' },
   linked_ll_user_id: null,
-  bind_token: 'bt-3',
 };
-sbState.profiles = [];
 r = await run(fakeReq({ action: 'bridge', grant: 'good-grant' }));
-check('missing account reported as needs_account', r.status === 200 && r.body?.needs_account === true && r.body?.email === 'bob@example.com', JSON.stringify(r.body));
+check('bridge (unlinked) -> needs_link, NO auto-link',
+  r.status === 200 && r.body?.needs_link === true && !r.body?.token_hash, JSON.stringify(r.body));
+check('unlinked bridge never calls generateLink or profile lookup',
+  sbState.generateLinkCalls === genCallsBefore && sbState.profileFetches === profileFetchesBefore,
+  `gen=${sbState.generateLinkCalls} prof=${sbState.profileFetches}`);
 
-// 4) hub rejects the grant -> clean 400 (no stack leak)
 r = await run(fakeReq({ action: 'bridge', grant: 'bad-grant' }));
 check('hub rejection surfaces as 400', r.status === 400 && /expired|Invalid/i.test(r.body?.error || ''), JSON.stringify(r.body));
 
-// 5) missing grant / unknown action / wrong method
+// ------------------------------------------------------------- edge cases ----
 r = await run(fakeReq({ action: 'bridge' }));
 check('missing grant -> 400', r.status === 400);
 r = await run(fakeReq({ action: 'nope' }));
@@ -163,16 +189,14 @@ const wrongMethod = await new Promise((resolve) => {
 });
 check('GET -> 405', wrongMethod.status === 405);
 
-// 6) per-IP rate limit: 10 allowed, 11th -> 429 (fresh IP, good grants)
 let last = null;
-for (let i = 0; i < 11; i += 1) last = await run(fakeReq({ action: 'bridge', grant: 'good-grant' }, '5.5.5.5'));
-check('rate limit kicks in on 11th attempt', last.status === 429, JSON.stringify(last.body));
+for (let i = 0; i < 11; i += 1) last = await run(fakeReq({ action: 'bridge', grant: 'good-grant' }, { ip: '5.5.5.5' }));
+check('bridge rate limit on 11th attempt', last.status === 429, JSON.stringify(last.body));
 
-// 7) service key never leaves the server: responses contain no secret material
 const dumped = JSON.stringify(await run(fakeReq({ action: 'bridge', grant: 'bad-grant' })));
 check('no service key in responses', !dumped.includes('sb_secret') && !dumped.includes('service_role'));
 
 console.log('');
-if (fails.length) { console.log(`FAIL: ${fails.length}/${checks} node bridge checks failed`); process.exit(1); }
-console.log(`PASS: ${checks} node bridge checks`);
+if (fails.length) { console.log(`FAIL: ${fails.length}/${checks} node identity checks failed`); process.exit(1); }
+console.log(`PASS: ${checks} node identity checks`);
 process.exit(0);

@@ -20,6 +20,11 @@ export default function Auth() {
   useEffect(() => {
     const bridgeEmail = sessionStorage.getItem('elimuvex_bridge_email');
     const bridgeErr = sessionStorage.getItem('elimuvex_bridge_error');
+    const bridgeMsg = sessionStorage.getItem('elimuvex_bridge_msg');
+    if (bridgeMsg) {
+      sessionStorage.removeItem('elimuvex_bridge_msg');
+      setMsg(bridgeMsg);
+    }
     if (bridgeEmail) {
       sessionStorage.removeItem('elimuvex_bridge_email');
       setF((prev) => ({ ...prev, email: bridgeEmail }));

@@ -95,6 +95,45 @@ def main():
     check("Supabase URL configured", bool(url), "set NEXT_PUBLIC_SUPABASE_URL / VITE_SUPABASE_URL in .env")
     check("Supabase URL looks like a project URL", bool(re.match(r"^https://[a-z0-9-]+\.supabase\.co$", url)) if url else False, url)
     check("publishable/anon key configured for browser probe", bool(anon_key))
+
+    # --- SQL migration safety (offline file audit, Phase 2) ----------------
+    sql_path = ROOT / "docs" / "SUPABASE_SETUP_SQL.sql"
+    if sql_path.exists():
+        sql = sql_path.read_text(encoding="utf-8", errors="replace")
+        sql_nc = re.sub(r"--[^\n]*", "", sql)  # strip comments before scanning
+        check("SQL: every CREATE TABLE is IF NOT EXISTS (additive)",
+              len(re.findall(r"create table", sql_nc, re.I)) ==
+              len(re.findall(r"create table if not exists", sql_nc, re.I)))
+        check("SQL: RLS enabled on all 16 tables",
+              len(re.findall(r"enable row level security", sql_nc, re.I)) == 16,
+              str(len(re.findall(r"enable row level security", sql_nc, re.I))))
+        # FK clauses like "on delete cascade" follow auth-user deletion and are
+        # safe; actual destructive statements are what we forbid.
+        destructive = re.search(
+            r"\bdrop\s+(table|schema|database|index|policy)\b|\btruncate\b|"
+            r"\bdelete\s+from\b|\bupdate\s+\w+\s+set\b", sql_nc, re.I)
+        check("SQL: no DROP/TRUNCATE/DELETE/UPDATE statements", not destructive,
+              destructive.group(0) if destructive else "destructive statement found")
+        check("SQL: no permissive anon policies (browser cannot touch tables)",
+              not re.search(r"create policy", sql_nc, re.I))
+    else:
+        check("SQL migration file present", False, "docs/SUPABASE_SETUP_SQL.sql missing")
+
+    # --- secret hygiene: no service keys in tracked public files -----------
+    tracked = [".env.combined", "capacitor.config.ts", "vercel.json",
+               "public/manifest.webmanifest", "android/app/src/main/res/values/strings.xml"]
+    leaks = []
+    for rel in tracked:
+        p = ROOT / rel
+        if p.exists() and re.search(r"sb_secret_[A-Za-z0-9]{16,}", p.read_text(encoding="utf-8", errors="replace")):
+            leaks.append(rel)
+    check("no service-role keys in tracked public files", not leaks, f"leaked: {leaks}")
+    android_web = ROOT / "android" / "app" / "src" / "main" / "assets" / "public"
+    if android_web.exists():
+        bad = [str(f.relative_to(ROOT)) for f in android_web.rglob("*")
+               if f.is_file() and f.suffix in {".js", ".html", ".json"}
+               and re.search(r"sb_secret_[A-Za-z0-9]{16,}", f.read_text(encoding="utf-8", errors="replace"))]
+        check("no service-role keys in Android web assets", not bad, f"leaked: {bad}")
     if service_key and service_key.startswith("sb_publishable_"):
         check("service key is not the public publishable key", False,
               "the VITE_/publishable key must never be used server-side as the service key")
