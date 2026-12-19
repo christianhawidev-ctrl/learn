@@ -40,7 +40,7 @@ function fmt(value, withTime = false) {
 }
 function badge(text, kind = '') { return `<span class="badge ${kind}">${esc(text)}</span>`; }
 function statusBadge(status) {
-  const map = {present:['Present','green'],joined:['Joined','green'],accepted:['Accepted','green'],graded:['Graded','green'],active:['Active','green'],pending:['Pending','amber'],late:['Late','amber'],invited:['Invited','blue'],submitted:['Submitted','blue'],draft:['Draft','blue'],published:['Published','green'],unpublished:['Unpublished',''],archived:['Archived',''],absent:['Absent','red'],declined:['Declined','red'],inactive:['Inactive','red'],late_submitted:['Late submission','amber'],reconciliation_required:['Reconciliation required','amber'],paid:['Paid','green'],partial:['Partially paid','amber'],requested:['Requested','blue'],issued:['Issued','blue']};
+  const map = {present:['Present','green'],joined:['Joined','green'],accepted:['Accepted','green'],graded:['Graded','green'],active:['Active','green'],pending:['Pending','amber'],late:['Late','amber'],invited:['Invited','blue'],submitted:['Submitted','blue'],draft:['Draft','blue'],published:['Published','green'],unpublished:['Unpublished',''],archived:['Archived',''],absent:['Absent','red'],declined:['Declined','red'],inactive:['Inactive','red'],late_submitted:['Late submission','amber'],reconciliation_required:['Reconciliation required','amber'],paid:['Paid','green'],partial:['Partially paid','amber'],requested:['Requested','blue'],issued:['Issued','blue'],shortlisted:['Shortlisted','blue'],interview:['Interview','amber'],waitlisted:['Waitlisted','amber'],enrolled:['Enrolled','green'],rejected:['Rejected','red'],approved:['Approved','green']};
   const x = map[status] || [status, '']; return badge(x[0], x[1]);
 }
 function attachmentBadge(status) {
@@ -203,8 +203,9 @@ function navItems() {
   const p = state.data.permissions, parent = ['parent','guardian'].includes(state.data.me.role);
   const items = [['dashboard','Dashboard','⌂'],['timetable','Timetable','▦'],['classes','Classes','▤'],['assignments','Assignments','✓'],['announcements','Announcements','◉'],['assemblies','Assemblies','★'],['exams','Exams & results','∑'],['report-cards','Report cards','▤']];
   if (!parent) items.push(['requests','Requests','↗']);
-  if (p.is_staff) items.push(['groups','Teacher groups','◌'],['attendance','Attendance','✓']);
-  if (p.manage_users) items.push(['people','People & positions','♟'],['parents','Parent links','♧']);
+  if (p.is_staff) items.push(['groups','Teacher groups','◌'],['attendance','Attendance','✓'],['lessons','Lesson plans','✎']);
+  if (p.manage_users) items.push(['people','People & positions','♟'],['parents','Parent links','♧'],['admissions','Admissions','⇉']);
+  if (state.data.me.role === 'student') items.push(['lessons','Lesson plans','✎']);
   if (parent) items.push(['parents','My children','♧']);
   if (p.manage_settings) items.push(['settings','School settings','⚙']);
   if (p.manage_finance || !p.is_staff) items.push(['finance','Finance','₹']);
@@ -212,6 +213,82 @@ function navItems() {
   if (p.manage_reports) items.push(['audit','Audit log','≡']);
   return items;
 }
+// ---------------------------------------------------------------- Admissions
+const ADMISSION_NEXT = {
+  submitted: ['shortlisted', 'interview', 'waitlisted', 'rejected'],
+  shortlisted: ['interview', 'accepted', 'waitlisted', 'rejected'],
+  interview: ['accepted', 'waitlisted', 'rejected'],
+  waitlisted: ['shortlisted', 'interview', 'accepted', 'rejected'],
+  accepted: ['enrolled', 'rejected'],
+  enrolled: [], rejected: [],
+};
+function renderAdmissions() {
+  const d = state.data;
+  const list = d.admissions || [];
+  const counts = {};
+  list.forEach(a => { counts[a.status] = (counts[a.status] || 0) + 1; });
+  const chips = Object.entries(counts).map(([k, v]) => `<span class="badge ${k === 'enrolled' ? 'green' : k === 'rejected' ? 'red' : 'blue'}">${esc(k)}: ${v}</span>`).join(' ');
+  const rows = list.map(a => {
+    const moves = (ADMISSION_NEXT[a.status] || []).map(s => `<button class="btn small" data-action="admission-status" data-id="${a.id}" data-status="${s}">→ ${esc(s)}</button>`).join(' ');
+    return `<div class="list-item"><div class="meta"><b>${esc(a.applicant_name)}</b>${statusBadge(a.status)}<span>${esc(a.class_name || 'No class chosen')}</span><span>${esc(a.guardian_phone || a.guardian_email || '')}</span></div>${(a.previous_school || a.notes) ? `<p class="muted">${esc(a.previous_school || a.notes)}</p>` : ''}<div class="actions">${moves}</div></div>`;
+  }).join('');
+  return pageHead('Admissions', 'Applicant pipeline: submitted → shortlisted → interview → accepted → enrolled',
+    `<button class="btn primary" data-action="new-admission">+ Record applicant</button>`) +
+    `<section class="card"><div class="meta muted" style="margin-bottom:10px">${chips || 'No applicants yet'}</div>${list.length ? `<div class="list">${rows}</div>` : empty('No applicants recorded yet. Use “Record applicant” to start the pipeline.')}</section>`;
+}
+function openAdmissionForm() {
+  const d = state.data;
+  openForm('Record applicant', [
+    { name: 'applicant_name', label: 'Applicant full name', required: true },
+    { name: 'dob', label: 'Date of birth', placeholder: 'YYYY-MM-DD' },
+    { name: 'guardian_name', label: 'Guardian name' },
+    { name: 'guardian_phone', label: 'Guardian phone' },
+    { name: 'guardian_email', label: 'Guardian email' },
+    { name: 'class_applying', label: 'Class applying for', type: 'select',
+      options: [{ value: '0', label: '— Not decided yet —' }, ...(d.classes || []).map(c => ({ value: String(c.id), label: c.name }))] },
+    { name: 'previous_school', label: 'Previous school' },
+    { name: 'notes', label: 'Notes', type: 'textarea' },
+  ], async v => {
+    await api('/admissions', { method: 'POST', body: { ...v, class_applying: Number(v.class_applying) || 0 } });
+    return { message: 'Applicant recorded.' };
+  });
+}
+
+// -------------------------------------------------------------- Lesson plans
+function renderLessons() {
+  const d = state.data, me = d.me;
+  const list = d.lesson_plans || [];
+  const canApprove = ['school_admin', 'principal', 'deputy_principal', 'head_of_studies', 'head_of_subject', 'head_of_department', 'deputy_academics_discipline', 'deputy_welfare'].includes(me.role);
+  const rows = list.map(p => {
+    const mine = p.created_by === me.id;
+    const actions = [];
+    if (mine && p.status === 'draft') actions.push(`<button class="btn small primary" data-action="lesson-status" data-id="${p.id}" data-status="submitted">Submit</button>`);
+    if (canApprove && p.status === 'submitted') actions.push(`<button class="btn small primary" data-action="lesson-status" data-id="${p.id}" data-status="approved">Approve</button>`);
+    if (canApprove && p.status === 'approved') actions.push(`<button class="btn small" data-action="lesson-status" data-id="${p.id}" data-status="draft">Return to draft</button>`);
+    return `<div class="list-item"><div class="meta"><b>${esc(p.subject)}</b>${statusBadge(p.status)}<span>${esc(p.class_name || 'Class ' + p.class_id)}</span>${p.week_label ? `<span>${esc(p.week_label)}</span>` : ''}<span>${esc(p.created_by_name || '')}</span></div><p class="muted">${esc(p.objective || 'No objective written yet.')}</p><div class="actions">${actions.join(' ')}</div></div>`;
+  }).join('');
+  const writer = ['school_admin', 'principal', 'deputy_principal', 'head_of_studies', 'head_of_subject', 'head_of_department', 'deputy_academics_discipline', 'deputy_welfare', 'class_teacher', 'subject_teacher', 'teacher'].includes(me.role);
+  return pageHead('Lesson plans', 'Draft → submit → leadership approves; students only see approved plans',
+    writer ? `<button class="btn primary" data-action="new-lesson">+ New lesson plan</button>` : '') +
+    `<section class="card">${list.length ? `<div class="list">${rows}</div>` : empty('No lesson plans yet.')}</section>`;
+}
+function openLessonForm() {
+  const d = state.data;
+  openForm('New lesson plan', [
+    { name: 'subject', label: 'Subject', required: true },
+    { name: 'class_id', label: 'Class', type: 'select', required: true,
+      options: (d.classes || []).map(c => ({ value: String(c.id), label: c.name })) },
+    { name: 'week_label', label: 'Week / period', placeholder: 'e.g. Week 3, Term 2' },
+    { name: 'academic_year', label: 'Academic year', placeholder: 'e.g. 2026' },
+    { name: 'objective', label: 'Learning objective', type: 'textarea' },
+    { name: 'activities', label: 'Activities & teaching methods', type: 'textarea' },
+    { name: 'reflection', label: 'Reflection (after the lesson)', type: 'textarea' },
+  ], async v => {
+    await api('/lesson-plans', { method: 'POST', body: { ...v, class_id: Number(v.class_id) } });
+    return { message: 'Lesson plan saved as draft.' };
+  });
+}
+
 function renderShell() {
   const d = state.data, me = d.me, items = navItems();
   if (!items.some(x => x[0] === state.page)) state.page = 'dashboard';
@@ -223,7 +300,7 @@ function renderShell() {
 function navigate(page) { state.page = page; if (location.hash.slice(1) !== page) location.hash = page; else renderPage(); }
 function renderPage() {
   if (!state.data) return;
-  const renderers = {dashboard:renderDashboard,timetable:renderTimetable,classes:renderClasses,people:renderPeople,parents:renderParents,settings:renderSettings,assignments:renderAssignments,'assignment-detail':renderAssignmentDetail,exams:renderExams,'report-cards':renderReportCards,finance:renderFinance,announcements:renderAnnouncements,assemblies:renderAssemblies,groups:renderGroups,'group-detail':renderGroupDetail,requests:renderRequests,attendance:renderAttendance,aurascan:renderAurascan,audit:renderAudit};
+  const renderers = {dashboard:renderDashboard,timetable:renderTimetable,classes:renderClasses,people:renderPeople,parents:renderParents,settings:renderSettings,assignments:renderAssignments,'assignment-detail':renderAssignmentDetail,exams:renderExams,'report-cards':renderReportCards,finance:renderFinance,announcements:renderAnnouncements,assemblies:renderAssemblies,groups:renderGroups,'group-detail':renderGroupDetail,requests:renderRequests,attendance:renderAttendance,aurascan:renderAurascan,audit:renderAudit,admissions:renderAdmissions,lessons:renderLessons};
   const fn = renderers[state.page] || renderDashboard;
   $('#content').innerHTML = fn();
   $$('.nav-button').forEach(b => b.classList.toggle('active', b.dataset.page === state.page || (state.page === 'assignment-detail' && b.dataset.page === 'assignments') || (state.page === 'group-detail' && b.dataset.page === 'groups')));
@@ -233,6 +310,9 @@ async function load() {
   try {
     state.data = await api('/bootstrap');
     if (state.data.permissions.manage_finance || !state.data.permissions.is_staff) state.data.finance = await api('/finance/overview');
+    // Phase 4 modules: admissions (people managers) + lesson plans (staff/students).
+    if (state.data.permissions.manage_users) { try { state.data.admissions = (await api('/admissions')).admissions; } catch { state.data.admissions = []; } }
+    if (state.data.permissions.is_staff || state.data.me.role === 'student') { try { state.data.lesson_plans = (await api('/lesson-plans')).lesson_plans; } catch { state.data.lesson_plans = []; } }
     if (location.hash.slice(1)) state.page = location.hash.slice(1); renderShell();
   }
   catch (err) { toast(err.message, 'error'); if (!state.data) renderAuth(err.message); }
@@ -691,6 +771,22 @@ async function handleAction(action, data) {
   if (action === 'unpublish-timetable') { if (confirm('Unpublish this timetable? It will remain in history.')) { await api(`/timetables/${data.id}/unpublish`, {method:'POST',body:{}}); await load(); } return; }
   if (action === 'substitute-teacher') { const t = d.timetables.find(x => x.id === Number(data.timetable)) || d.timetable; const entry = t?.entries.find(x => x.id === Number(data.entry)); if (t && entry) openSubstitutionForm(t, entry); return; }
   if (action === 'new-user') return openUserForm();
+  if (action === 'new-admission') return openAdmissionForm();
+  if (action === 'admission-status') {
+    const next = data.status;
+    if (!confirm(`Move this applicant to “${next}”?`)) return;
+    await api(`/admissions/${Number(data.id)}`, { method: 'PATCH', body: { status: next } });
+    toast(`Applicant moved to ${next}`);
+    await load();
+    return;
+  }
+  if (action === 'new-lesson') return openLessonForm();
+  if (action === 'lesson-status') {
+    await api(`/lesson-plans/${Number(data.id)}`, { method: 'PATCH', body: { status: data.status } });
+    toast(`Lesson plan → ${data.status}`);
+    await load();
+    return;
+  }
   if (action === 'edit-user') { const u = [...d.staff,...d.students].find(x => x.id === Number(data.id)); if (u) openUserForm(u); return; }
   if (action === 'new-student') return openUserForm(null,{role:'student'});
   if (action === 'new-class') return openClassForm();
