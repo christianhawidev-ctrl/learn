@@ -66,20 +66,49 @@ npx cap sync android     # copies it into the Android project
    keyPassword=YOUR_KEY_PASSWORD
    ```
 
-**Debug APK (test on a device):**
-```bash
-cd android && ./gradlew assembleDebug        # Windows: gradlew.bat assembleDebug
-# output: android/app/build/outputs/apk/debug/app-debug.apk
+**Debug APK (test on a device)** — Windows:
+```bat
+cd android
+gradlew.bat assembleDebug
+:: output: android\app\build\outputs\apk\debug\app-debug.apk
+```
+Linux/macOS: `cd android && ./gradlew assembleDebug`
+
+**Release APK (sideload / direct install)** — Windows:
+```bat
+cd android
+gradlew.bat assembleRelease
+:: output: android\app\build\outputs\apk\release\app-release.apk
+:: signed automatically when android\keystore.properties exists
 ```
 
-**Release AAB (for Play Store):**
-```bash
-cd android && ./gradlew bundleRelease
-# output: android/app/build/outputs/bundle/release/app-release.aab
+**Android App Bundle (Play Store)** — Windows:
+```bat
+cd android
+gradlew.bat bundleRelease
+:: output: android\app\build\outputs\bundle\release\app-release.aab
 ```
-If `keystore.properties` is missing, `assembleRelease` still works but
-produces an **unsigned** APK (fine for direct installs after
-`apksigner sign`).
+If `keystore.properties` is missing, release outputs are **unsigned**
+(fine for direct installs after `apksigner sign`, but Play Store requires
+a signed AAB).
+
+**Before every build**, refresh the web assets from the repo root:
+```bat
+npm ci
+npm run android:sync
+```
+
+**Build-time configuration (Supabase + API)** — the Android app is the same
+React build as the website, so it needs your public config baked in **before**
+`npm run android:sync`. Create a git-ignored `.env` in the repo root:
+```properties
+VITE_SUPABASE_URL=https://YOUR-PROJECT.supabase.co
+VITE_SUPABASE_ANON_KEY=sb_publishable_...        (public by design)
+VITE_API_PREFIX=https://YOUR-SERVER              (omit if same origin)
+```
+Never put the `sb_secret_` service key here — it stays server-side only.
+Without these values the app builds fine but signs in against the inert
+placeholder (login will not work).
 
 **Deep link:** `elimuvex://` opens the app (domain-based links need a
 verified domain — left as a scheme-only intent on purpose).

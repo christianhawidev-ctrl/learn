@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- ELIMUVEX brand colors (Phase 6 palette: indigo #4F46E5 -> violet #7C3AED).
+         These must be defined by the app: styles.xml references them and no
+         library ships resources with these exact names (AGP resource linking
+         fails with "resource color/colorPrimary not found" otherwise). -->
+    <color name="colorPrimary">#4F46E5</color>
+    <color name="colorPrimaryDark">#4338CA</color>
+    <color name="colorAccent">#7C3AED</color>
+</resources>

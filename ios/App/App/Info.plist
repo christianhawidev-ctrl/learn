@@ -24,6 +24,22 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<!-- Camera is required for AuraScan face sign-in / face setup inside the
+	     WebView. Without this key iOS terminates the app on first camera use. -->
+	<key>NSCameraUsageDescription</key>
+	<string>ELIMUVEX uses the camera for face sign-in and attendance. Images are processed by your school's server and never sent to third parties.</string>
+	<!-- Deep links: elimuvex://… opens the app (mirrors the Android intent-filter). -->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.learnlive.app</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>elimuvex</string>
+			</array>
+		</dict>
+	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
