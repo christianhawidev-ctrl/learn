@@ -1,6 +1,8 @@
-import { Suspense, lazy } from 'react';
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { Suspense, lazy, useEffect, useRef } from 'react';
+import { BrowserRouter, Routes, Route, Navigate, useNavigate } from 'react-router-dom';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
+import supabase from './lib/supabase';
+import { api } from './lib/api';
 import { ThemeProvider } from './contexts/ThemeContext';
 import ProtectedRoute from './components/ProtectedRoute';
 import Layout from './components/Layout';
@@ -38,6 +40,43 @@ function LearningProtectedRoute({ children }: { children: React.ReactNode }) {
   return children;
 }
 
+// ELIMUVEX Campus -> Learning single sign-on: the School Hub redirects here
+// with a single-use 2-minute grant (?bridge=…). Redeem it for a normal
+// Supabase session (magic-link token exchanged client-side, never a password).
+function BridgeSignIn() {
+  const nav = useNavigate();
+  const started = useRef(false);
+  useEffect(() => {
+    if (started.current) return;
+    const params = new URLSearchParams(window.location.search);
+    const grant = params.get('bridge');
+    if (!grant) return;
+    started.current = true;
+    params.delete('bridge');
+    const qs = params.toString();
+    window.history.replaceState({}, '', `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`);
+    (async () => {
+      try {
+        const d = await api('/api/auth', { method: 'POST', body: JSON.stringify({ action: 'bridge', grant }) });
+        if (d?.token_hash) {
+          const { error } = await supabase.auth.verifyOtp({ token_hash: d.token_hash, type: 'magiclink' } as any);
+          if (error) throw error;
+          nav('/dashboard', { replace: true });
+        } else if (d?.needs_account) {
+          if (d.email) sessionStorage.setItem('elimuvex_bridge_email', d.email);
+          nav('/signup', { replace: true });
+        } else {
+          throw new Error('Sign-in link failed');
+        }
+      } catch (e: any) {
+        sessionStorage.setItem('elimuvex_bridge_error', e?.message || 'Sign-in link failed');
+        nav('/login', { replace: true });
+      }
+    })();
+  }, [nav]);
+  return null;
+}
+
 function RouteLoader() {
   return (
     <div className="min-h-screen grid place-items-center bg-[#f6f7fb]">
@@ -55,6 +94,7 @@ export default function App() {
       <ThemeProvider>
       <AuthProvider>
         <BrowserRouter basename={import.meta.env.VITE_ROUTER_BASENAME || '/'}>
+          <BridgeSignIn />
           <Connectivity />
           <ScrollToTop />
           <Toaster />

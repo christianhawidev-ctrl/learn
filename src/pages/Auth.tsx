@@ -16,6 +16,20 @@ export default function Auth() {
   const [busy, setBusy] = useState(false); const [err, setErr] = useState(''); const [msg, setMsg] = useState('');
   const inp = 'w-full border border-slate-300 rounded-xl px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 bg-white';
   useEffect(() => { if (user) nav('/face-check', { replace: true }); }, [user]);
+  // Messages carried over from the Campus -> Learning bridge (?bridge=…).
+  useEffect(() => {
+    const bridgeEmail = sessionStorage.getItem('elimuvex_bridge_email');
+    const bridgeErr = sessionStorage.getItem('elimuvex_bridge_error');
+    if (bridgeEmail) {
+      sessionStorage.removeItem('elimuvex_bridge_email');
+      setF((prev) => ({ ...prev, email: bridgeEmail }));
+      setMsg(`No ELIMUVEX Learning account uses ${bridgeEmail} yet — create one below and your school sign-in will connect automatically.`);
+    }
+    if (bridgeErr) {
+      sessionStorage.removeItem('elimuvex_bridge_error');
+      setErr(bridgeErr);
+    }
+  }, []);
   // AuraScan face sign-in (only shown when AuraScan is switched on and online).
   const [aura, setAura] = useState<AuraConfig | null>(null); const [faceMode, setFaceMode] = useState(false);
   useEffect(() => { getAuraConfig().then(c => { if (c.enabled) setAura(c); }); }, []);

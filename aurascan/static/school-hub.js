@@ -217,7 +217,7 @@ function renderShell() {
   if (!items.some(x => x[0] === state.page)) state.page = 'dashboard';
   const unread = d.notifications.filter(n => !n.read_at).length;
   app.innerHTML = `<header class="topbar"><div class="topbar-brand"><div class="brand-mark">E</div><div><b>${esc(d.school.name)}</b><small>ELIMUVEX Campus · ${esc(d.school.slug)}</small></div></div><div class="topbar-actions"><span class="role-pill">${esc(me.position || me.role_label || ROLE_LABELS[me.role])}</span><span class="badge blue">${unread} new</span><button class="btn small" data-action="logout">Log out</button></div></header>
-    <div class="shell"><aside class="sidebar">${items.map(([id,label,icon]) => `<button class="nav-button ${state.page === id || (state.page === 'assignment-detail' && id === 'assignments') || (state.page === 'group-detail' && id === 'groups') ? 'active' : ''}" data-page="${id}"><span class="nav-icon">${icon}</span>${esc(label)}</button>`).join('')}<div class="sidebar-foot"><a href="/">ELIMUVEX Vision</a><br><a href="/learnlive/">ELIMUVEX Learning</a></div></aside><main class="content" id="content"></main></div>`;
+    <div class="shell"><aside class="sidebar">${items.map(([id,label,icon]) => `<button class="nav-button ${state.page === id || (state.page === 'assignment-detail' && id === 'assignments') || (state.page === 'group-detail' && id === 'groups') ? 'active' : ''}" data-page="${id}"><span class="nav-icon">${icon}</span>${esc(label)}</button>`).join('')}<div class="sidebar-foot"><a href="/">ELIMUVEX Vision</a><br><a href="/learnlive/" data-action="bridge-learning">ELIMUVEX Learning</a><br><button class="linklike" data-action="link-status-learning" style="background:none;border:0;padding:0;color:inherit;font:inherit;cursor:pointer;text-decoration:underline">Learning link status</button></div></aside><main class="content" id="content"></main></div>`;
   renderPage();
 }
 function navigate(page) { state.page = page; if (location.hash.slice(1) !== page) location.hash = page; else renderPage(); }
@@ -636,6 +636,32 @@ async function downloadFile(id) {
 async function handleAction(action, data) {
   const d = state.data;
   if (action === 'logout') return logout();
+  if (action === 'bridge-learning') {
+    // Single sign-on into ELIMUVEX Learning: mint a 2-minute single-use grant
+    // and hand the browser over; falls back to a plain visit when unavailable.
+    try {
+      const g = await api('/identity/bridge-grant', { method: 'POST', body: {} });
+      location.href = '/learnlive/?bridge=' + encodeURIComponent(g.grant);
+    } catch (e) { location.href = '/learnlive/'; }
+    return;
+  }
+  if (action === 'link-status-learning') {
+    try {
+      const s = await api('/identity/link-status');
+      showModal('ELIMUVEX Learning link', s.linked
+          ? `<div class="modal-body"><p class="muted">Connected to learning account <b>${esc(s.ll_email || s.ll_user_id)}</b> since ${esc(s.linked_at || '')}.</p><div class="form-actions"><button class="btn" data-action="unlink-learning">Unlink</button><button class="btn primary" data-close-modal>Done</button></div></div>`
+          : `<div class="modal-body"><p class="muted">Not connected yet. Open ELIMUVEX Learning from the sidebar while signed in here — the first sign-in links the two accounts automatically when the emails match.</p><div class="form-actions"><button class="btn primary" data-close-modal>Got it</button></div></div>`);
+    } catch (e) { toast(e.message, 'error'); }
+    return;
+  }
+  if (action === 'unlink-learning') {
+    if (confirm('Disconnect this school account from ELIMUVEX Learning?')) {
+      await api('/identity/unlink', { method: 'POST', body: {} });
+      toast('ELIMUVEX Learning account unlinked');
+      closeModal();
+    }
+    return;
+  }
   if (action === 'edit-aurascan') return openAurascanForm();
   if (action === 'link-parent') return openParentLinkForm();
   if (action === 'unlink-parent') { if (confirm('Remove this parent link? Existing records will no longer be visible to that parent.')) { await api(`/parents/${data.parent}/links/${data.student}`, {method:'DELETE'}); await load(); } return; }

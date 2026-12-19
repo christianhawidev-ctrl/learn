@@ -325,6 +325,17 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_sh_entries_timetable ON sh_timetable_entries(timetable_id);
             CREATE INDEX IF NOT EXISTS idx_sh_notifications_user ON sh_notifications(user_id, read_at);
             CREATE UNIQUE INDEX IF NOT EXISTS ux_sh_notifications_event_key ON sh_notifications(event_key);
+            CREATE TABLE IF NOT EXISTS sh_identity_links(
+                id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL, sh_user_id INTEGER NOT NULL,
+                ll_user_id TEXT NOT NULL, ll_email TEXT DEFAULT '', linked_at TEXT, unlinked_at TEXT,
+                UNIQUE(school_id, sh_user_id));
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_sh_identity_links_active
+                ON sh_identity_links(school_id, ll_user_id) WHERE unlinked_at IS NULL;
+            CREATE TABLE IF NOT EXISTS sh_bridge_grants(
+                jti TEXT PRIMARY KEY, user_id INTEGER NOT NULL, school_id INTEGER NOT NULL,
+                purpose TEXT NOT NULL DEFAULT 'bridge', expires_at REAL NOT NULL,
+                created_at TEXT, used_at TEXT);
+            CREATE INDEX IF NOT EXISTS idx_sh_bridge_grants_user ON sh_bridge_grants(user_id, created_at);
             """
         )
         # CREATE TABLE IF NOT EXISTS does not add columns to an existing school hub.
@@ -1533,6 +1544,220 @@ def logout(request: Request, user=Depends(school_user)):
 @router.get("/me")
 def me(user=Depends(school_user)):
     return {"user": user, "school": {"id": user["school_id"], "name": user["school_name"], "slug": user["school_slug"]}}
+
+
+# ---------------------------------------------------------------------------
+# Cross-system identity (ELIMUVEX Campus <-> ELIMUVEX Learning).
+#
+# A signed-in school user asks for a single-use, short-lived sign-in grant;
+# the browser carries it to /learnlive/?bridge=…, where the LearnLive server
+# redeems it, resolves the matching Supabase account by email, optionally
+# records the link in sh_identity_links, and hands back a one-time magic-link
+# token the SPA exchanges for a normal session.  NO passwords, NO Supabase
+# keys and NO long-lived cross-system tokens are ever stored here.  All new
+# tables are additive (CREATE TABLE IF NOT EXISTS) and reversible.
+# ---------------------------------------------------------------------------
+_BRIDGE_TTL = 120  # seconds a grant / bind token stays valid
+_BRIDGE_RATE: dict = {}
+
+
+def _rate_ok(kind: str, key: str, limit: int, window: float = 60.0) -> bool:
+    now = time.time()
+    bucket = _BRIDGE_RATE.setdefault(f"{kind}:{key}", [])
+    bucket[:] = [t for t in bucket if now - t < window]
+    if len(bucket) >= limit:
+        return False
+    bucket.append(now)
+    return True
+
+
+def _bridge_secret() -> bytes:
+    """Server-local secret used only to sign 2-minute cross-system grants."""
+    path = core.DATA / "bridge_secret"
+    try:
+        existing = path.read_bytes().strip()
+        if len(existing) >= 32:
+            return existing
+    except FileNotFoundError:
+        pass
+    secret = secrets.token_hex(32).encode()
+    try:
+        path.write_bytes(secret)
+        path.chmod(0o600)
+    except OSError:
+        pass  # read-only data dir: in-memory secret until restart (grants are 2 min anyway)
+    return secret
+
+
+def _bridge_sign(payload: dict) -> str:
+    raw = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).rstrip(b"=")
+    mac = hmac.new(_bridge_secret(), raw, hashlib.sha256).digest()
+    sig = base64.urlsafe_b64encode(mac).rstrip(b"=")
+    return "v1." + raw.decode() + "." + sig.decode()
+
+
+def _bridge_verify(token: str) -> Optional[dict]:
+    try:
+        ver, raw, sig = token.split(".")
+        if ver != "v1":
+            return None
+        raw_b = raw.encode()
+        expect = base64.urlsafe_b64encode(
+            hmac.new(_bridge_secret(), raw_b, hashlib.sha256).digest()
+        ).rstrip(b"=")
+        if not hmac.compare_digest(expect, sig.encode()):
+            return None
+        payload = json.loads(base64.urlsafe_b64decode(raw_b + b"=" * (-len(raw_b) % 4)))
+        if payload.get("typ") not in ("bridge", "bind"):
+            return None
+        if int(payload.get("exp") or 0) < time.time():
+            return None
+        return payload
+    except Exception:
+        return None
+
+
+@router.post("/identity/bridge-grant")
+def bridge_grant(user: dict = Depends(school_user)):
+    """Issue a single-use sign-in grant for this school account (2 min, rate-limited)."""
+    if not _rate_ok("grant", f"{user['school_id']}:{user['id']}", 10):
+        raise HTTPException(429, "Too many sign-in links requested — wait a minute")
+    jti = secrets.token_urlsafe(18)
+    exp = time.time() + _BRIDGE_TTL
+    with core.db() as c:
+        c.execute("DELETE FROM sh_bridge_grants WHERE expires_at < ?", (time.time() - 3600,))
+        c.execute(
+            "INSERT INTO sh_bridge_grants(jti,user_id,school_id,purpose,expires_at,created_at) VALUES(?,?,?,?,?,?)",
+            (jti, user["id"], user["school_id"], "bridge", exp, core.now_iso()),
+        )
+    grant = _bridge_sign({"v": 1, "typ": "bridge", "uid": user["id"], "sid": user["school_id"],
+                         "exp": int(exp), "jti": jti})
+    return {"grant": grant, "expires_in": _BRIDGE_TTL}
+
+
+@router.post("/identity/consume-grant")
+def consume_grant(request: Request, payload: dict = Body(...)):
+    """Redeem a grant (called by the LearnLive server, single use, rate-limited)."""
+    fwd = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    client = fwd or (request.client.host if request.client else "local")
+    if not _rate_ok("consume", client[:64], 30):
+        raise HTTPException(429, "Too many attempts — wait a minute")
+    p = _bridge_verify(str(payload.get("grant") or ""))
+    if not p or p.get("typ") != "bridge":
+        raise HTTPException(400, "Invalid or expired sign-in link")
+    jti = str(p.get("jti") or "")
+    with core.db() as c:
+        row = c.execute("SELECT * FROM sh_bridge_grants WHERE jti=?", (jti,)).fetchone()
+        if not row or row["used_at"]:
+            raise HTTPException(400, "This sign-in link was already used")
+        if row["expires_at"] < time.time():
+            raise HTTPException(400, "This sign-in link expired")
+        if row["user_id"] != p.get("uid") or row["school_id"] != p.get("sid"):
+            raise HTTPException(400, "Invalid or expired sign-in link")
+        c.execute("UPDATE sh_bridge_grants SET used_at=? WHERE jti=?", (core.now_iso(), jti))
+        user = c.execute(
+            "SELECT * FROM sh_users WHERE id=? AND school_id=? AND active=1",
+            (p["uid"], p["sid"]),
+        ).fetchone()
+        if not user:
+            raise HTTPException(400, "This school account is no longer active")
+        school = c.execute("SELECT name FROM sh_schools WHERE id=?", (user["school_id"],)).fetchone()
+        link = c.execute(
+            "SELECT * FROM sh_identity_links WHERE school_id=? AND sh_user_id=? AND unlinked_at IS NULL",
+            (user["school_id"], user["id"]),
+        ).fetchone()
+        bind_jti = secrets.token_urlsafe(18)
+        bind_exp = time.time() + _BRIDGE_TTL
+        c.execute(
+            "INSERT INTO sh_bridge_grants(jti,user_id,school_id,purpose,expires_at,created_at) VALUES(?,?,?,?,?,?)",
+            (bind_jti, user["id"], user["school_id"], "bind", bind_exp, core.now_iso()),
+        )
+        _audit(c, {"school_id": user["school_id"], "id": user["id"]}, "Bridge sign-in grant consumed", "")
+    return {
+        "identity": {
+            "user_id": user["id"], "school_id": user["school_id"],
+            "username": user["username"], "full_name": user["full_name"],
+            "email": (user["email"] or "").strip(), "role": user["role"],
+            "role_label": ROLE_LABELS.get(user["role"], user["position"] or "Staff"),
+            "school_name": school["name"] if school else "",
+        },
+        "linked_ll_user_id": link["ll_user_id"] if link else None,
+        "bind_token": _bridge_sign({"v": 1, "typ": "bind", "uid": user["id"], "sid": user["school_id"],
+                                   "exp": int(bind_exp), "jti": bind_jti}),
+    }
+
+
+@router.post("/identity/bind")
+def bind_identity(payload: dict = Body(...)):
+    """Record the link: the Learning account's email MUST equal this school account's email."""
+    p = _bridge_verify(str(payload.get("bind_token") or ""))
+    if not p or p.get("typ") != "bind":
+        raise HTTPException(400, "Invalid or expired link token")
+    ll_user_id = str(payload.get("ll_user_id") or "").strip().lower()
+    ll_email = str(payload.get("ll_email") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", ll_user_id):
+        raise HTTPException(400, "Invalid learning account id")
+    if "@" not in ll_email:
+        raise HTTPException(400, "A valid email is required to link accounts")
+    jti = str(p.get("jti") or "")
+    with core.db() as c:
+        row = c.execute("SELECT * FROM sh_bridge_grants WHERE jti=?", (jti,)).fetchone()
+        if not row or row["used_at"] or row["expires_at"] < time.time():
+            raise HTTPException(400, "Link token expired")
+        if row["user_id"] != p.get("uid") or row["purpose"] != "bind":
+            raise HTTPException(400, "Invalid or expired link token")
+        user = c.execute(
+            "SELECT * FROM sh_users WHERE id=? AND school_id=? AND active=1",
+            (row["user_id"], row["school_id"]),
+        ).fetchone()
+        if not user:
+            raise HTTPException(400, "This school account is no longer active")
+        if (user["email"] or "").strip().lower() != ll_email:
+            raise HTTPException(403, "The learning account email must match this school account's email")
+        c.execute("UPDATE sh_bridge_grants SET used_at=? WHERE jti=?", (core.now_iso(), jti))
+        now = core.now_iso()
+        # One Learning account may be linked to only one active profile per school.
+        c.execute(
+            "UPDATE sh_identity_links SET unlinked_at=? WHERE school_id=? AND ll_user_id=? AND sh_user_id<>?",
+            (now, user["school_id"], ll_user_id, user["id"]),
+        )
+        c.execute(
+            """INSERT INTO sh_identity_links(school_id, sh_user_id, ll_user_id, ll_email, linked_at, unlinked_at)
+               VALUES(?,?,?,?,?,NULL)
+               ON CONFLICT(school_id, sh_user_id) DO UPDATE SET
+                 ll_user_id=excluded.ll_user_id, ll_email=excluded.ll_email,
+                 linked_at=excluded.linked_at, unlinked_at=NULL""",
+            (user["school_id"], user["id"], ll_user_id, ll_email, now),
+        )
+        _audit(c, {"school_id": user["school_id"], "id": user["id"]},
+               "ELIMUVEX Learning account linked", ll_email)
+    return {"linked": True}
+
+
+@router.get("/identity/link-status")
+def link_status(user: dict =Depends(school_user)):
+    with core.db() as c:
+        link = c.execute(
+            "SELECT ll_user_id, ll_email, linked_at FROM sh_identity_links "
+            "WHERE school_id=? AND sh_user_id=? AND unlinked_at IS NULL",
+            (user["school_id"], user["id"]),
+        ).fetchone()
+    return {"linked": bool(link),
+            "ll_user_id": link["ll_user_id"] if link else None,
+            "ll_email": link["ll_email"] if link else None,
+            "linked_at": link["linked_at"] if link else None}
+
+
+@router.post("/identity/unlink")
+def unlink_identity(user: dict = Depends(school_user)):
+    with core.db() as c:
+        c.execute(
+            "UPDATE sh_identity_links SET unlinked_at=? WHERE school_id=? AND sh_user_id=? AND unlinked_at IS NULL",
+            (core.now_iso(), user["school_id"], user["id"]),
+        )
+        _audit(c, {"school_id": user["school_id"], "id": user["id"]},
+               "ELIMUVEX Learning account unlinked", "")
+    return {"linked": False}
 
 
 def _require_school_admin(user: dict):
