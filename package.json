@@ -14,7 +14,11 @@
     "start:combined": "bash scripts/start-combined.sh",
     "android:sync": "npm run build:android && cap sync android",
     "android:open": "cap open android",
-    "android:apk": "npm run build:android && cap sync android && cd android && ./gradlew assembleDebug"
+    "android:apk": "npm run build:android && cap sync android && cd android && ./gradlew assembleDebug",
+    "desktop:dev": "tauri dev",
+    "desktop:build": "tauri build",
+    "desktop:build:win": "tauri build --bundles nsis,msi",
+    "desktop:build:linux": "tauri build --bundles appimage,deb"
   },
   "dependencies": {
     "@capacitor/android": "^8.7.1",
@@ -31,7 +35,9 @@
     "three": "^0.187.0"
   },
   "devDependencies": {
+    "@capacitor/ios": "^8.7.1",
     "@eslint/js": "^9.39.1",
+    "@tauri-apps/cli": "^2.13.1",
     "@types/node": "^24.19.1",
     "@types/react": "^19.2.7",
     "@types/react-dom": "^19.2.3",
