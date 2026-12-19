@@ -3,7 +3,7 @@ import AuraScanCapture, { type AuraScanResult } from '../components/AuraScanCapt
 import { getAuraConfig, FACE_LOGIN_FLAG, type AuraConfig } from '../lib/aurascan';
 import { apiUrl } from '../lib/api';
 import { Link, useNavigate, useLocation } from 'react-router-dom';
-import { GraduationCap, BookOpen, Presentation, ScanFace } from 'lucide-react';
+import { BookOpen, Presentation, ScanFace } from 'lucide-react';
 import supabase, { supabaseConfigured } from '../lib/supabase';
 import { signInWithGoogle } from '../lib/googleAuth';
 import { useAuth } from '../contexts/AuthContext';
@@ -66,13 +66,13 @@ export default function Auth() {
   };
   return <div className="min-h-screen grid lg:grid-cols-2 bg-white">
     <div className="hidden lg:flex flex-col justify-between bg-gradient-to-br from-indigo-700 via-indigo-800 to-violet-900 text-white p-10">
-      <Link to="/" className="flex items-center gap-2.5"><span className="w-10 h-10 rounded-2xl bg-white/15 grid place-items-center"><GraduationCap size={22} /></span><span className="font-extrabold text-xl">ELIMUVEX</span></Link>
+      <Link to="/" className="flex items-center gap-3"><span className="bg-white rounded-2xl px-4 py-3 shadow-xl inline-flex"><img src={`${import.meta.env.BASE_URL}branding/elimuvex-logo.png`} alt="ELIMUVEX — Schools, Colleges and University Campuses" className="h-9 w-auto" /></span><span className="sr-only">ELIMUVEX</span></Link>
       <div><h1 className="text-4xl font-extrabold leading-tight">Your classroom is<br />waiting for you.</h1><p className="text-indigo-200 mt-3 max-w-md">Live lessons, face-verified attendance, assignments and grades — completely free for teachers and students everywhere.</p>
       <div className="mt-8 space-y-3 text-sm">{['Register your face once — attendance takes care of itself','Join live classes from any device, no app to install','Create unlimited classes with simple join codes'].map(t => <p key={t} className="flex gap-2.5"><ScanFace size={18} className="text-teal-300 shrink-0" />{t}</p>)}</div></div>
       <p className="text-xs text-indigo-300">Free forever · No credit card · 60 seconds to start</p>
     </div>
     <div className="flex items-center justify-center p-5 bg-[#fbfbfe]"><div className="w-full max-w-md">
-      <Link to="/" className="lg:hidden flex items-center gap-2 mb-6"><span className="w-9 h-9 rounded-xl bg-indigo-600 grid place-items-center text-white"><GraduationCap size={20} /></span><span className="font-extrabold text-lg">ELIMUVEX</span></Link>
+      <Link to="/" className="lg:hidden flex items-center gap-2 mb-6"><img src={`${import.meta.env.BASE_URL}branding/elimuvex-logo.png`} alt="ELIMUVEX — Schools, Colleges and University Campuses" className="h-9 w-auto" /><span className="sr-only">ELIMUVEX</span></Link>
             <h2 className="text-3xl font-extrabold">{mode === 'forgot' ? 'Reset your password' : mode === 'signup' ? 'Create your free account' : 'Welcome back'}</h2>
             <p className="text-slate-500 text-sm mt-1.5">{mode === 'forgot' ? 'We will email you a secure reset link.' : mode === 'signup' ? 'Teachers and students welcome. Free forever.' : 'Sign in to join your classes.'}</p>
       {!supabaseConfigured && <p className="mt-4 text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3.5 py-2.5">Preview mode: connect Supabase to enable ELIMUVEX accounts. The ELIMUVEX Vision console is available at the site root.</p>}

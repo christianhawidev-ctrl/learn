@@ -38,7 +38,7 @@ check("PWA manifest name is ELIMUVEX", '"name": "ELIMUVEX' in manifest)
 check("PWA manifest short_name is ELIMUVEX", '"short_name": "ELIMUVEX"' in manifest)
 
 sw = read("public/sw.js")
-check("service worker cache version bumped (v5)", "learnlive-shell-v5" in sw)
+check("service worker cache version bumped (v6)", "learnlive-shell-v6" in sw)
 check("offline page branded ELIMUVEX", "ELIMUVEX · offline" in sw)
 
 # --- React app --------------------------------------------------------------
@@ -72,13 +72,16 @@ hub_js = read("aurascan/static/school-hub.js")
 check("school-hub auth heading branded", "<h1>ELIMUVEX Campus</h1>" in hub_js)
 check("school-hub cross-links branded", "ELIMUVEX Vision" in hub_js and "ELIMUVEX Learning" in hub_js)
 check("school-hub topbar branded", "ELIMUVEX Campus · ${esc(d.school.slug)}" in hub_js)
-check("school-hub brand mark is E", hub_js.count('brand-mark">E<') >= 2)
+check("school-hub platform marks use official icon (x2)",
+      hub_js.count('brand-mark') >= 2 and hub_js.count('/static/icons/icon-192.png') >= 2)
+check("school-hub sign-in shows official logo",
+      "/static/elimuvex-logo.png" in hub_js)
 
 hub_manifest = read("aurascan/static/school-hub-manifest.webmanifest")
 check("school-hub manifest branded", '"name": "ELIMUVEX Campus' in hub_manifest)
 
 hub_sw = read("aurascan/static/school-hub-sw.js")
-check("school-hub SW version bumped (v2)", "school-hub-v2" in hub_sw)
+check("school-hub SW version bumped (v3)", "school-hub-v3" in hub_sw)
 check("school-hub offline page branded", "ELIMUVEX Campus · offline" in hub_sw)
 
 # --- AuraScan (Vision) ------------------------------------------------------
@@ -100,7 +103,8 @@ check("Android applicationId preserved", 'applicationId "com.learnlive.app"' in 
 manifest = read("android/app/src/main/AndroidManifest.xml")
 check("Android deep-link scheme configured", 'android:scheme="elimuvex"' in manifest)
 check("Android release signing reads keystore.properties", "keystore.properties" in read("android/app/build.gradle"))
-check("launcher background is brand indigo", "#4F46E5" in read("android/app/src/main/res/values/ic_launcher_background.xml"))
+check("launcher background matches official icon surround (white)",
+      "#FFFFFF" in read("android/app/src/main/res/values/ic_launcher_background.xml"))
 cap = read("capacitor.config.ts")
 check("Capacitor appName is ELIMUVEX", "appName: 'ELIMUVEX'" in cap)
 check("Capacitor appId preserved", "appId: 'com.learnlive.app'" in cap)
@@ -135,6 +139,45 @@ check("hub sidebar links back to Learning+Vision", 'href="/learnlive/">ELIMUVEX 
 check("SMS alert templates branded", "ELIMUVEX ALERT" in read("aurascan/app/plus_msg.py"))
 check("assistant templates branded (EN+SW)", "TAHADHARI ELIMUVEX" in read("aurascan/app/plus_assist.py"))
 check("weekly summary branded", "ELIMUVEX weekly summary" in read("aurascan/app/plus_insights.py"))
+
+# --- Official brand assets (user-supplied logo + app icon) ------------------
+ALT_TEXT = "ELIMUVEX — Schools, Colleges and University Campuses"
+for p in ("branding/official/elimuvex-logo-source.png",
+          "branding/official/elimuvex-app-icon-source.png",
+          "branding/official/elimuvex-logo-transparent.png",
+          "branding/official/elimuvex-app-icon-square.png",
+          "branding/official/elimuvex-app-icon-1024.png",
+          "public/branding/elimuvex-logo.png",
+          "public/branding/elimuvex-app-icon.png",
+          "aurascan/static/elimuvex-logo.png",
+          "public/apple-touch-icon.png"):
+    check(f"official asset present: {p}", (ROOT / p).read_bytes()[:8].startswith(b"\x89PNG"))
+check("favicon.ico is a real ICO", (ROOT / "public/favicon.ico").read_bytes()[:4] == b"\x00\x00\x01\x00")
+check("tauri Windows icon present", (ROOT / "src-tauri/icons/icon.ico").read_bytes()[:4] == b"\x00\x00\x01\x00")
+check("tauri macOS icon present", (ROOT / "src-tauri/icons/icon.icns").read_bytes()[:4] == b"icns")
+check("favicon.svg embeds official icon art", "data:image/png" in read("public/favicon.svg"))
+check("vision favicon/logo.svg embeds official icon art", "data:image/png" in read("aurascan/static/logo.svg"))
+check("browser theme colour is official brand blue", 'content="#002573"' in index)
+check("apple touch icon link points at PNG", "apple-touch-icon.png" in index)
+landing = read("src/pages/Landing.tsx")
+check("landing nav shows official logo with exact alt", "branding/elimuvex-logo.png" in landing and ALT_TEXT in landing)
+check("landing hero shows official logo", landing.count("branding/elimuvex-logo.png") >= 3)
+check("landing footer shows official logo", "© 2026 ELIMUVEX" in landing)
+auth = read("src/pages/Auth.tsx")
+check("auth pages show official logo (x2) with exact alt",
+      auth.count("branding/elimuvex-logo.png") >= 2 and auth.count(ALT_TEXT) >= 2)
+layout = read("src/components/Layout.tsx")
+check("app shell uses official app icon with exact alt",
+      "branding/elimuvex-app-icon.png" in layout and ALT_TEXT in layout)
+vision = read("aurascan/static/index.html")
+check("vision login shows official logo", "/static/elimuvex-logo.png" in vision and ALT_TEXT in vision)
+check("vision display name is ELIMUVEX (no legacy title)",
+      'content="ELIMUVEX Vision"' in vision and 'content="AuraScan"' not in vision)
+# Multi-school protection: institution branding must remain untouched.
+hub_check = read("aurascan/static/school-hub.js")
+check("institution logo system intact (school settings logo_url)",
+      'alt="School logo"' in hub_check and "logo_url" in hub_check)
+check("institution name still shown in hub topbar", "esc(d.school.name)" in hub_check)
 
 print()
 if fails:

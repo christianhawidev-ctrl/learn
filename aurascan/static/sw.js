@@ -1,7 +1,7 @@
 /* AuraScan service worker: installable app + instant start + offline page.
    API calls are NEVER cached (always live data); the app shell is network-first
    so updates show immediately, with the cache used only when offline. */
-const VERSION = "aurascan-v3.8.0";
+const VERSION = "aurascan-v3.9.0";
 const SHELL = ["/", "/kiosk", "/static/style.css", "/static/app.js", "/static/plus.js", "/static/plus3.js", "/static/insta.js", "/static/brain.js", "/static/brain3d.js", "/static/powers.js", "/static/where.js", "/static/aide.js", "/static/erase.js", "/static/geo.js", "/static/music.js", "/static/i18n.js", "/static/logo.svg", "/static/icons/icon-192.png", "/manifest.webmanifest"];
 
 self.addEventListener("install", (e) => {
