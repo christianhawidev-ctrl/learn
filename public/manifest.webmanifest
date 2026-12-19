@@ -1,7 +1,7 @@
 {
-  "name": "LearnLive — Learn Together, Live & Free",
-  "short_name": "LearnLive",
-  "description": "Live classes, schedules, assignments and face-verified attendance.",
+  "name": "ELIMUVEX — Learning, Campus & Vision",
+  "short_name": "ELIMUVEX",
+  "description": "Live classes, schedules, assignments, school management and face-verified attendance.",
   "id": "./",
   "start_url": "./dashboard",
   "scope": "./",

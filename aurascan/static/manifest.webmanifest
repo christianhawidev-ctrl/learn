@@ -1,6 +1,6 @@
 {
-  "name": "AuraScan",
-  "short_name": "AuraScan",
+  "name": "ELIMUVEX Vision",
+  "short_name": "ELIMUVEX",
   "description": "Face recognition attendance, access control and identity for schools and organisations.",
   "id": "/",
   "start_url": "/?source=app#dashboard",

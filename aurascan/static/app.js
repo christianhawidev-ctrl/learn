@@ -947,7 +947,7 @@ async function tabSystem(el, s, admin) {
     </div>
     <div style="display:flex;flex-direction:column;gap:16px">
       ${si ? `<div class="card"><h2>System</h2><div class="kv-list">
-        <span>AuraScan</span><b>v${esc(si.version)}</b>
+        <span>ELIMUVEX Vision</span><b>v${esc(si.version)}</b>
         <span>Computer</span><div>${esc(si.hostname)} · ${esc(si.os)} (${esc(si.machine)})</div>
         <span>Python / OpenCV</span><div>${esc(si.python)} / ${esc(si.opencv)}</div>
         <span>Running for</span><div>${si.uptime_s > 86400 ? Math.floor(si.uptime_s / 86400) + " days" : si.uptime_s > 3600 ? Math.floor(si.uptime_s / 3600) + " hours" : Math.max(1, Math.floor(si.uptime_s / 60)) + " minutes"}</div>

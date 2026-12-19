@@ -206,7 +206,7 @@ def weekly_text(short=False):
     o = overview(weeks=3)
     s = core.get_settings()
     w = o["weeks"][-2] if len(o["weeks"]) >= 2 else (o["weeks"][-1] if o["weeks"] else {})
-    lines = [f"AuraScan weekly summary - {s.get('org_name')}",
+    lines = [f"ELIMUVEX weekly summary - {s.get('org_name')}",
              f"Last week attendance: {w.get('rate', '-')}%, on time: {w.get('punctuality', '-')}%."]
     lines += o["tips"][:3 if short else 10]
     if o["risk"]:
@@ -221,7 +221,7 @@ def send_weekly():
     if s.get("smtp_host") and (s.get("weekly_report_email") or s.get("alert_email_to")):
         try:
             pro.send_email({**s, "alert_email_to": s.get("weekly_report_email") or s.get("alert_email_to")},
-                           f"AuraScan weekly summary - {s.get('org_name')}", weekly_text())
+                           f"ELIMUVEX weekly summary - {s.get('org_name')}", weekly_text())
             sent.append("email")
         except Exception as e:
             print("[AuraScan] weekly email:", e)

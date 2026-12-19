@@ -43,7 +43,7 @@ function RouteLoader() {
     <div className="min-h-screen grid place-items-center bg-[#f6f7fb]">
       <div className="text-center">
         <span className="w-12 h-12 rounded-2xl bg-gradient-to-br from-indigo-600 to-violet-600 grid place-items-center text-white mx-auto animate-pulse"><GraduationCap size={22} /></span>
-        <p className="text-slate-400 text-sm mt-3">Loading LearnLive…</p>
+        <p className="text-slate-400 text-sm mt-3">Loading ELIMUVEX…</p>
       </div>
     </div>
   );

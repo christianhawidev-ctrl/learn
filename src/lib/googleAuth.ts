@@ -11,7 +11,7 @@ function buildGoogleUrl(appName: string) {
   const state = btoa(JSON.stringify({ origin: window.location.origin, appName, supabaseUrl, supabaseAnonKey }));
   return `https://accounts.google.com/o/oauth2/v2/auth?client_id=${clientId}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&scope=openid%20email%20profile&prompt=select_account&state=${encodeURIComponent(state)}`;
 }
-export function signInWithGoogle(appName = 'LearnLive') {
+export function signInWithGoogle(appName = 'ELIMUVEX') {
   if (!supabaseConfigured) { toast.error('Connect Supabase before using Google sign-in.'); return; }
   const url = buildGoogleUrl(appName);
   if (!url) { toast.error('Google sign-in is not configured here — please use email & password (it is free).'); return; }

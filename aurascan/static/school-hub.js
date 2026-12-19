@@ -118,7 +118,7 @@ function renderAuth(message = '') {
   if (recovery) return renderRecovery(decodeURIComponent(recovery[1]));
   state.data = null;
   app.innerHTML = `<div class="auth-page"><div class="auth-wrap">
-    <div class="auth-brand"><div class="brand-mark">S</div><div><h1>School Hub</h1><p>Learning, attendance and school life — together</p></div></div>
+    <div class="auth-brand"><div class="brand-mark">E</div><div><h1>ELIMUVEX Campus</h1><p>Learning, attendance and school life — together</p></div></div>
     <div class="auth-grid">
       <section class="auth-card"><h2>Sign in</h2><p class="muted">Use the account given by your school.</p>
         <form id="login-form">
@@ -126,7 +126,7 @@ function renderAuth(message = '') {
           <label class="field"><span>Username</span><input name="username" required autocomplete="username"></label>
           <label class="field"><span>Password</span><input name="password" type="password" required autocomplete="current-password"></label>
           <div class="form-error" id="login-error">${esc(message)}</div>
-          <button class="btn primary block" type="submit">Sign in to School Hub</button>
+          <button class="btn primary block" type="submit">Sign in to ELIMUVEX Campus</button>
         </form>
         <button type="button" class="link-btn" id="forgot-password" style="margin-top:12px">Forgot password?</button>
       </section>
@@ -142,7 +142,7 @@ function renderAuth(message = '') {
         </form>
       </section>
     </div>
-    <div class="auth-links"><a href="/">← AuraScan console</a><a href="/learnlive/">LearnLive →</a><span>School data is separated by school.</span></div>
+    <div class="auth-links"><a href="/">← ELIMUVEX Vision</a><a href="/learnlive/">ELIMUVEX Learning →</a><span>School data is separated by school.</span></div>
   </div></div>`;
   $('#login-form').onsubmit = async (e) => {
     e.preventDefault(); const f = new FormData(e.target); const error = $('#login-error'); error.textContent = '';
@@ -216,8 +216,8 @@ function renderShell() {
   const d = state.data, me = d.me, items = navItems();
   if (!items.some(x => x[0] === state.page)) state.page = 'dashboard';
   const unread = d.notifications.filter(n => !n.read_at).length;
-  app.innerHTML = `<header class="topbar"><div class="topbar-brand"><div class="brand-mark">S</div><div><b>${esc(d.school.name)}</b><small>School Hub · ${esc(d.school.slug)}</small></div></div><div class="topbar-actions"><span class="role-pill">${esc(me.position || me.role_label || ROLE_LABELS[me.role])}</span><span class="badge blue">${unread} new</span><button class="btn small" data-action="logout">Log out</button></div></header>
-    <div class="shell"><aside class="sidebar">${items.map(([id,label,icon]) => `<button class="nav-button ${state.page === id || (state.page === 'assignment-detail' && id === 'assignments') || (state.page === 'group-detail' && id === 'groups') ? 'active' : ''}" data-page="${id}"><span class="nav-icon">${icon}</span>${esc(label)}</button>`).join('')}<div class="sidebar-foot"><a href="/">AuraScan console</a><br><a href="/learnlive/">LearnLive</a></div></aside><main class="content" id="content"></main></div>`;
+  app.innerHTML = `<header class="topbar"><div class="topbar-brand"><div class="brand-mark">E</div><div><b>${esc(d.school.name)}</b><small>ELIMUVEX Campus · ${esc(d.school.slug)}</small></div></div><div class="topbar-actions"><span class="role-pill">${esc(me.position || me.role_label || ROLE_LABELS[me.role])}</span><span class="badge blue">${unread} new</span><button class="btn small" data-action="logout">Log out</button></div></header>
+    <div class="shell"><aside class="sidebar">${items.map(([id,label,icon]) => `<button class="nav-button ${state.page === id || (state.page === 'assignment-detail' && id === 'assignments') || (state.page === 'group-detail' && id === 'groups') ? 'active' : ''}" data-page="${id}"><span class="nav-icon">${icon}</span>${esc(label)}</button>`).join('')}<div class="sidebar-foot"><a href="/">ELIMUVEX Vision</a><br><a href="/learnlive/">ELIMUVEX Learning</a></div></aside><main class="content" id="content"></main></div>`;
   renderPage();
 }
 function navigate(page) { state.page = page; if (location.hash.slice(1) !== page) location.hash = page; else renderPage(); }
