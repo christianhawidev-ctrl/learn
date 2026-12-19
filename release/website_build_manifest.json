@@ -1,0 +1,267 @@
+{
+  "artifact": "ELIMUVEX website (production build)",
+  "built_at_utc": "2026-12-19T04:18:17+00:00",
+  "commit": "df34eea",
+  "command": "npm run build (Vite + TypeScript strict, type-check passed)",
+  "file_count": 51,
+  "total_bytes": 5799428,
+  "integrity": "sha256 per file",
+  "files": [
+    {
+      "path": "assets/AIAssistant-Cphqpj0f.js",
+      "bytes": 36383,
+      "sha256": "2d14ef87791db30948ca23d86886bdebc59fa19b45c03595f17ba12efbdb1c29"
+    },
+    {
+      "path": "assets/Achievements-uAUi-vZx.js",
+      "bytes": 7045,
+      "sha256": "f3d84b9c8ddb31d094e4ff4e8ae4e03bc8080c19c1ecf02be813601f52b6f751"
+    },
+    {
+      "path": "assets/AuraScanCapture-Cr0o45Fh.js",
+      "bytes": 7433,
+      "sha256": "b816e7905b4ac7fefaa39d03967b856cdd9f15006e09a65a0ca8edce0fcde2ea"
+    },
+    {
+      "path": "assets/Auth-LJHxyHeR.js",
+      "bytes": 10726,
+      "sha256": "f6df9b82fb5e9792ca73b463405ef45534d2858b32aefc0ae2516881c535812a"
+    },
+    {
+      "path": "assets/BrainLab-Ce2TYSrK.js",
+      "bytes": 700922,
+      "sha256": "ef89b0506133f0a646314ee4f72d0378a8e2c1f30991208b166beccd465a905a"
+    },
+    {
+      "path": "assets/ClassDetail-DzPhuhYu.js",
+      "bytes": 22966,
+      "sha256": "aa04897421c63dcf3aa1cd59b293790922a2aecfe21276984a9bdda5aca0f8e5"
+    },
+    {
+      "path": "assets/ClassModals-BZ1HhU5d.js",
+      "bytes": 7227,
+      "sha256": "a4bcccb474f8669954a2a1efc3e214aae21932bff86e37951c35bb08d3dff8b0"
+    },
+    {
+      "path": "assets/Classes-D9LuAnOZ.js",
+      "bytes": 3525,
+      "sha256": "c318b62f693823d78bb3f4b6d020656cd10312712797c90fa89c2f5db2d8516f"
+    },
+    {
+      "path": "assets/Dashboard-DwZzlziL.js",
+      "bytes": 10450,
+      "sha256": "e468f759ceeba90a27f55e5a6404b1070eb48853a38430b1e76633def999a3d8"
+    },
+    {
+      "path": "assets/FaceCapture-CxUNBBbu.js",
+      "bytes": 5796,
+      "sha256": "94f4bc8f84ab5ef2b3ea8529ade683661bb740a023f9fa9ee9c3e9cb32fb44f6"
+    },
+    {
+      "path": "assets/FaceCheck-c0T_L1F4.js",
+      "bytes": 7805,
+      "sha256": "d461f2ae0359bc0f8985436fe52569c0c3ac3cbd8ca816fd32b4a16a708d9454"
+    },
+    {
+      "path": "assets/FaceSetup-D2StTjWt.js",
+      "bytes": 11485,
+      "sha256": "59d97cf828141f6a5274e2c05c10272841f7e263f0ffaa3013a63c791157d86b"
+    },
+    {
+      "path": "assets/Landing-ChRyQ4iJ.js",
+      "bytes": 12309,
+      "sha256": "3db1b34000d829eb82b59637c3ee58b0060f0de8293e6e715d3927d3c47c5e5c"
+    },
+    {
+      "path": "assets/Profile-DHxl5Gcx.js",
+      "bytes": 8510,
+      "sha256": "c3c460cb43a6280d55933a70f2a07d384016161d8f87fc2b52a028e3be978f1b"
+    },
+    {
+      "path": "assets/ResetPassword-H4FX9b-h.js",
+      "bytes": 3533,
+      "sha256": "4b4cc123a074dc286ad1dda4013a22bb6c43cf9f238bb3cbbf9d1969587982dd"
+    },
+    {
+      "path": "assets/Room-DVNOFCXH.js",
+      "bytes": 28673,
+      "sha256": "bf1f310e5153a086af7f9b545e221810d95ae984af05e3b329d4dfc6943c75fb"
+    },
+    {
+      "path": "assets/Schedule-B41S94lL.js",
+      "bytes": 4476,
+      "sha256": "9da55ffcf08da5bc9005d82c57c0eb0f5af815130bf630a4a72f167e0c695077"
+    },
+    {
+      "path": "assets/XPWidget-B3Nillwx.js",
+      "bytes": 1503,
+      "sha256": "ac37cd723ace66af214be0b63b84fcd28733813e8c0735aaeabf03f97e7e6319"
+    },
+    {
+      "path": "assets/arrow-right-Bi7ppRDs.js",
+      "bytes": 166,
+      "sha256": "44a0be934b6213953860dbc164525a5e9c6515fd64319b718140d3b666f11669"
+    },
+    {
+      "path": "assets/check-BC6M_PGP.js",
+      "bytes": 120,
+      "sha256": "59425225f767591098d9081eeaffb1d5b8e31f198b5e0713b2020ba451f5b5c8"
+    },
+    {
+      "path": "assets/chevron-right-DelOIAcZ.js",
+      "bytes": 131,
+      "sha256": "06f116dc036f953c8f77af100d93122f7a56dc938daf212eca8fef3ad7a70459"
+    },
+    {
+      "path": "assets/clipboard-check-BwAn-LSo.js",
+      "bytes": 300,
+      "sha256": "0f89e56ac80df639c7f07bf54197b26ebfc920a8be07b8bc54b70f7fbb9474f2"
+    },
+    {
+      "path": "assets/copy-D4cd4huS.js",
+      "bytes": 232,
+      "sha256": "1450f083085e4fd70defa42948c5f8809a1bc1637c55ac683bb88d7cf010a598"
+    },
+    {
+      "path": "assets/crown-BSF51VzK.js",
+      "bytes": 363,
+      "sha256": "c10a53893170fc966ca7b61f3bbd554681e7eb6d437815d935c9025ea6f1053f"
+    },
+    {
+      "path": "assets/faceMatch-CEyv73__.js",
+      "bytes": 2449,
+      "sha256": "23037c618aab8738235c773437ec538502bb38a06f84d651a7dd768d3894fb00"
+    },
+    {
+      "path": "assets/index-Br2CcMO8.css",
+      "bytes": 68636,
+      "sha256": "5aa5a4b562e73db8742f50d498461a97dc1a8b51a09a1161790670b29e10fcb7"
+    },
+    {
+      "path": "assets/index-DbZus8RN.js",
+      "bytes": 602373,
+      "sha256": "7307b5c4b5172f26ca0052d81445f512af04021a5731cd39f07115a7cfb4bfc0"
+    },
+    {
+      "path": "assets/key-round-gdS2Yz7u.js",
+      "bytes": 351,
+      "sha256": "dacaa6092f7063e08f18077c23ff66d34ece36f61492e15d69c8507c02e92253"
+    },
+    {
+      "path": "assets/learnLive-BPYvbIu8.js",
+      "bytes": 1480,
+      "sha256": "b9002a5160c8921bbbc0d8650b4904cf75f98322772e7ca31c4ef7dcc39c88a8"
+    },
+    {
+      "path": "assets/messages-square-BKYPKGes.js",
+      "bytes": 366,
+      "sha256": "e9de966d522fc02d6b4ff5a040bf1ff7d17f8537eff3e767f1dc5936caaeed50"
+    },
+    {
+      "path": "assets/rotate-ccw-BN_NEq4V.js",
+      "bytes": 201,
+      "sha256": "674870abe82bbbb5849984be7de6a564419a51ede6906a7c863aa7f2a71a1237"
+    },
+    {
+      "path": "assets/save-Jvw3ldy3.js",
+      "bytes": 328,
+      "sha256": "d827fd6417f45a1026d2bac92e1503fe07cb57ae5b7104d8b667aab53950ef95"
+    },
+    {
+      "path": "assets/send-B2vtW0UU.js",
+      "bytes": 291,
+      "sha256": "bc172b1532b3b65ca7621d45035e87a3a8bd7c3e86a28e972282033096f1fc55"
+    },
+    {
+      "path": "assets/shield-check-CFgWtH2i.js",
+      "bytes": 316,
+      "sha256": "aa034f9488186377f10f2d49ed3f41a0e9ae649d9466a12cd2c7f4e7e7e9d877"
+    },
+    {
+      "path": "assets/upload-gjzL8Bx3.js",
+      "bytes": 848,
+      "sha256": "e7d620e2deacdb1adbe0b3ca9c716e5e63af4bd48a336ac1a606274071843d39"
+    },
+    {
+      "path": "assets/users-B2_4dBHN.js",
+      "bytes": 307,
+      "sha256": "899e4a5cce8996b93e2fc105b1d7d4e69a73c99d2e2f3a4d4a24d35c28a1624f"
+    },
+    {
+      "path": "assets/zap-6ZDjeLX4.js",
+      "bytes": 414,
+      "sha256": "9b26754956461d3bfc77bf92d8b24e2fa460276017bbbaa68a2419cd01964825"
+    },
+    {
+      "path": "favicon.svg",
+      "bytes": 504,
+      "sha256": "f9f3c76106f2cefde43859e6185469a2dd06d1161614240e35569fd2dfe8777f"
+    },
+    {
+      "path": "icons/icon-192.png",
+      "bytes": 3152,
+      "sha256": "d72d09330edb318e4b08a5ab4b6ef6f7e5aa03636dbae3e65444a64f9c3f1e80"
+    },
+    {
+      "path": "icons/icon-512.png",
+      "bytes": 14970,
+      "sha256": "de3bc27467b5709d0661ca6dfb1bfadf81dd43d955c06472d36f45c8cff208bd"
+    },
+    {
+      "path": "icons/maskable-512.png",
+      "bytes": 14466,
+      "sha256": "e03a2b617af2851a7c4f9f2a548880b74bf11a6c063cc05f8e7cd12839408b19"
+    },
+    {
+      "path": "images/hero-class.png",
+      "bytes": 2442477,
+      "sha256": "37502bc8bef33f34afda5d3c3617be0e55afd1966b0bfe1fe457da9e31d54260"
+    },
+    {
+      "path": "index.html",
+      "bytes": 878,
+      "sha256": "1c2452cfff90b3b2079a2788302c8db95f7f53a3b31ee8519ee7b2c42b932f73"
+    },
+    {
+      "path": "manifest.webmanifest",
+      "bytes": 1018,
+      "sha256": "e0235de2ddd93a14bcfd84e6a45f2ae5de180c11f5f5d5f760ccf4104d67aa31"
+    },
+    {
+      "path": "models/ATTRIBUTION.md",
+      "bytes": 2342,
+      "sha256": "958f2e804719e95f28f5e8850efa2bdf4859fb3e8f28bdc248168b947d941b25"
+    },
+    {
+      "path": "models/BodyParts3D-LICENSE.txt",
+      "bytes": 715,
+      "sha256": "0e26340c8fadac4a0478d23dd12f4cb20b4043c436d0ab95eacb062391a7ec84"
+    },
+    {
+      "path": "models/README.md",
+      "bytes": 1201,
+      "sha256": "33744a125c85ec9ac13bc38ca3d1b9e08b0b01997a0147b5a8ed756d70612c6c"
+    },
+    {
+      "path": "models/brain.glb",
+      "bytes": 1661268,
+      "sha256": "c2cb042aecd2db758996680dab7449ab695287d23903ea823485fb945cc603e6"
+    },
+    {
+      "path": "models/model-manifest.json",
+      "bytes": 80217,
+      "sha256": "7e915a0545de3568b020f4fe5ac8740f4b630eb1b0082a20e9457f2faf2434f5"
+    },
+    {
+      "path": "sw.js",
+      "bytes": 4284,
+      "sha256": "461e527721cde3e35217d5cc019c1f98944426eede8367287ca7929f3aae1cc6"
+    },
+    {
+      "path": "vite.svg",
+      "bytes": 1497,
+      "sha256": "4a748afd443918bb16591c834c401dae33e87861ab5dbad0811c3a3b4a9214fb"
+    }
+  ],
+  "note": "APK/AAB, Windows and Linux installers are NOT built here (no JDK/SDK, no Rust toolchain in this sandbox) \u2014 exact user commands are in docs/INSTALL_GUIDE.md"
+}

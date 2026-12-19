@@ -28,3 +28,13 @@ keystore.properties
 *.keystore
 *.jks
 android/keystore.properties
+
+# Phase 12: release artifacts are build outputs (manifest + website are committed,
+# but never commit keystores or signed bundles)
+release/*.aab
+release/*.apk
+release/*.exe
+release/*.msi
+release/*.AppImage
+release/*.deb
+release/*.dmg
