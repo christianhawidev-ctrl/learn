@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Plus, Hash, Video, ScanFace, BookOpen, CalendarDays, ClipboardList, BadgeCheck, ArrowRight } from 'lucide-react';
+import { Plus, Hash, Video, ScanFace, BookOpen, CalendarDays, ClipboardList, BadgeCheck, ArrowRight, School, Eye } from 'lucide-react';
 import { api, fmtDate } from '../lib/api';
 import { useAuth } from '../contexts/AuthContext';
 import { ClassCard, CreateClassModal, JoinClassModal } from '../components/ClassModals';
@@ -28,6 +28,15 @@ export default function Dashboard() {
       { i: ClipboardList, c: 'bg-amber-100 text-amber-700', v: isTeacher ? assignments.length : pending.length, l: isTeacher ? 'Assignments posted' : 'Assignments to do' },
       { i: BadgeCheck, c: 'bg-teal-100 text-teal-700', v: myAtt.length, l: 'Lessons attended (face)' },
     ].map((s, i) => <motion.div key={s.l} initial={{ opacity: 0, y: 14 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: i * 0.06, duration: 0.3, ease: 'easeOut' }} whileHover={{ y: -3 }} className="bg-white rounded-3xl border border-slate-200/80 p-5"><span className={`w-11 h-11 rounded-2xl grid place-items-center ${s.c}`}><s.i size={22} /></span><p className="text-3xl font-extrabold mt-3">{loading ? '–' : s.v}</p><p className="text-xs text-slate-500 font-medium mt-0.5">{s.l}</p></motion.div>)}</div>
+    <p className="text-xs font-extrabold tracking-widest text-slate-400 uppercase mt-7">Your ELIMUVEX workspace</p>
+    <div className="grid sm:grid-cols-3 gap-4 mt-3">{[
+      { t: 'ELIMUVEX Learning', d: `${profile?.role || 'member'} · you're here`, i: BookOpen, cur: true, bg: 'from-indigo-600 to-violet-600', href: '' },
+      { t: 'ELIMUVEX Campus', d: typeof localStorage !== 'undefined' && localStorage.getItem('school_hub_token') ? 'Signed in · open your school office' : 'Sign in with your school code', i: School, cur: false, bg: 'from-violet-600 to-fuchsia-600', href: '/school-hub' },
+      { t: 'ELIMUVEX Vision', d: 'Face attendance & access console', i: Eye, cur: false, bg: 'from-teal-600 to-emerald-600', href: '/' },
+    ].map((m, i) => <motion.div key={m.t} initial={{ opacity: 0, y: 14 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.25 + i * 0.06, duration: 0.3, ease: 'easeOut' }} whileHover={{ y: -3 }}>{m.cur
+      ? <div className={`rounded-3xl p-4 bg-gradient-to-br ${m.bg} text-white h-full`}><span className="w-10 h-10 rounded-2xl bg-white/20 grid place-items-center"><m.i size={20} /></span><p className="font-extrabold mt-3">{m.t}</p><p className="text-xs text-white/80 mt-0.5 capitalize">{m.d}</p></div>
+      : <a href={m.href} className={`block rounded-3xl p-4 bg-gradient-to-br ${m.bg} text-white h-full hover:shadow-lg hover:shadow-violet-200 transition-shadow`}><span className="w-10 h-10 rounded-2xl bg-white/20 grid place-items-center"><m.i size={20} /></span><p className="font-extrabold mt-3 flex items-center gap-1.5">{m.t} <ArrowRight size={14} /></p><p className="text-xs text-white/80 mt-0.5">{m.d}</p></a>}
+    </motion.div>)}</div>
     <div className="grid lg:grid-cols-5 gap-6 mt-8">
       <section className="lg:col-span-3"><div className="flex justify-between items-center"><h2 className="font-extrabold text-xl">My classes</h2><Link to="/classes" className="text-sm font-bold text-indigo-700 inline-flex items-center gap-1">See all <ArrowRight size={15} /></Link></div>
       {loading ? <p className="text-slate-400 text-sm mt-4">Loading your classes…</p> : classes.length === 0 ? <div className="bg-white border-2 border-dashed border-slate-200 rounded-3xl p-8 text-center mt-4"><BookOpen className="mx-auto text-slate-300" size={36} /><p className="font-bold mt-3">No classes yet</p><p className="text-sm text-slate-500 mt-1">{isTeacher ? 'Create your first class and share its join code.' : 'Ask your teacher for their class join code to get started.'}</p><div className="flex justify-center gap-2 mt-4">{isTeacher && <button onClick={() => setModal('create')} className="bg-indigo-600 text-white font-bold px-4 py-2 rounded-full text-sm">Create class</button>}<button onClick={() => setModal('join')} className="bg-teal-600 text-white font-bold px-4 py-2 rounded-full text-sm">Join with code</button></div></div>

@@ -108,6 +108,14 @@ for p in ("public/icons/icon-192.png", "public/icons/icon-512.png",
     data = (ROOT / p).read_bytes()[:8]
     check(f"PNG asset present: {p}", data.startswith(b"\x89PNG"))
 
+# --- Unified navigation (Phase 2) ------------------------------------------
+check("sidebar Modules: Campus link", "'/school-hub'" in layout and "ELIMUVEX Campus" in layout)
+check("sidebar Modules: Vision link", "ELIMUVEX Vision" in layout and "CONSOLE" in layout)
+dash = read("src/pages/Dashboard.tsx")
+check("dashboard workspace launcher present", "Your ELIMUVEX workspace" in dash)
+check("dashboard launcher has 3 modules", dash.count("ELIMUVEX Learning") >= 1 and dash.count("ELIMUVEX Campus") >= 1 and dash.count("ELIMUVEX Vision") >= 1)
+check("hub sidebar links back to Learning+Vision", 'href="/learnlive/">ELIMUVEX Learning' in hub_js and 'href="/">ELIMUVEX Vision' in hub_js)
+
 # --- Notification/SMS templates --------------------------------------------
 check("SMS alert templates branded", "ELIMUVEX ALERT" in read("aurascan/app/plus_msg.py"))
 check("assistant templates branded (EN+SW)", "TAHADHARI ELIMUVEX" in read("aurascan/app/plus_assist.py"))
