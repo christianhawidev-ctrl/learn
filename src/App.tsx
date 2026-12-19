@@ -15,6 +15,7 @@ import { GraduationCap } from 'lucide-react';
 // page needs; everything else streams in on demand as people navigate.
 const Landing = lazy(() => import('./pages/Landing'));
 const Auth = lazy(() => import('./pages/Auth'));
+const ResetPassword = lazy(() => import('./pages/ResetPassword'));
 const Dashboard = lazy(() => import('./pages/Dashboard'));
 const Classes = lazy(() => import('./pages/Classes'));
 const ClassDetail = lazy(() => import('./pages/ClassDetail'));
@@ -63,6 +64,7 @@ export default function App() {
                 <Route path="/" element={<Landing />} />
                 <Route path="/login" element={<Auth />} />
                 <Route path="/signup" element={<Auth />} />
+                <Route path="/reset-password" element={<ResetPassword />} />
                 <Route path="/room/:sessionId" element={<ProtectedRoute><Room /></ProtectedRoute>} />
                 <Route path="/face-check" element={<ProtectedRoute><FaceCheck /></ProtectedRoute>} />
                 <Route element={<LearningProtectedRoute><Layout /></LearningProtectedRoute>}>

@@ -11,7 +11,7 @@ import { playSignInSound, playErrorSound } from '../lib/sound';
 
 export default function Auth() {
   const loc = useLocation(); const nav = useNavigate(); const { user } = useAuth();
-  const [mode, setMode] = useState<'login' | 'signup'>(loc.pathname.includes('signup') ? 'signup' : 'login');
+  const [mode, setMode] = useState<'login' | 'signup' | 'forgot'>(loc.pathname.includes('signup') ? 'signup' : 'login');
   const [f, setF] = useState({ name: '', email: '', password: '', role: 'student' });
   const [busy, setBusy] = useState(false); const [err, setErr] = useState(''); const [msg, setMsg] = useState('');
   const inp = 'w-full border border-slate-300 rounded-xl px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 bg-white';
@@ -19,12 +19,20 @@ export default function Auth() {
   // AuraScan face sign-in (only shown when AuraScan is switched on and online).
   const [aura, setAura] = useState<AuraConfig | null>(null); const [faceMode, setFaceMode] = useState(false);
   useEffect(() => { getAuraConfig().then(c => { if (c.enabled) setAura(c); }); }, []);
+  const resetRedirect = () => `${window.location.origin}${(import.meta.env.VITE_ROUTER_BASENAME || '').replace(/\/+$/, '')}/reset-password`;
   const submit = async (e: any) => {
     e.preventDefault(); setErr(''); setMsg('');
     if (!supabaseConfigured) return setErr('LearnLive account storage is not configured yet. Add the Supabase environment variables described in README.md, or use the AuraScan console.');
     if (mode === 'signup' && !f.name.trim()) return setErr('Please enter your full name.');
-    if (f.password.length < 6) return setErr('Password must be at least 6 characters.');
+    if (mode !== 'forgot' && f.password.length < 6) return setErr('Password must be at least 6 characters.');
     setBusy(true);
+    if (mode === 'forgot') {
+      const { error } = await supabase.auth.resetPasswordForEmail(f.email.trim(), { redirectTo: resetRedirect() });
+      setBusy(false);
+      if (error) { playErrorSound(); return setErr(error.message); }
+      playSignInSound();
+      return setMsg('Check your email for a password reset link. Open it in this same browser, then choose a new password.');
+    }
     if (mode === 'signup') {
       localStorage.setItem('pending_profile', JSON.stringify({ full_name: f.name.trim(), role: f.role }));
       const { data, error } = await supabase.auth.signUp({ email: f.email.trim(), password: f.password });
@@ -46,8 +54,8 @@ export default function Auth() {
     </div>
     <div className="flex items-center justify-center p-5 bg-[#fbfbfe]"><div className="w-full max-w-md">
       <Link to="/" className="lg:hidden flex items-center gap-2 mb-6"><span className="w-9 h-9 rounded-xl bg-indigo-600 grid place-items-center text-white"><GraduationCap size={20} /></span><span className="font-extrabold text-lg">LearnLive</span></Link>
-      <h2 className="text-3xl font-extrabold">{mode === 'signup' ? 'Create your free account' : 'Welcome back'}</h2>
-      <p className="text-slate-500 text-sm mt-1.5">{mode === 'signup' ? 'Teachers and students welcome. Free forever.' : 'Sign in to join your classes.'}</p>
+            <h2 className="text-3xl font-extrabold">{mode === 'forgot' ? 'Reset your password' : mode === 'signup' ? 'Create your free account' : 'Welcome back'}</h2>
+            <p className="text-slate-500 text-sm mt-1.5">{mode === 'forgot' ? 'We will email you a secure reset link.' : mode === 'signup' ? 'Teachers and students welcome. Free forever.' : 'Sign in to join your classes.'}</p>
       {!supabaseConfigured && <p className="mt-4 text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3.5 py-2.5">Preview mode: connect Supabase to enable LearnLive accounts. The AuraScan console is available at the site root.</p>}
       {err && <p className="mt-4 text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3.5 py-2.5">{err}</p>}
       {msg && <p className="mt-4 text-sm text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-xl px-3.5 py-2.5">{msg}</p>}
@@ -57,14 +65,15 @@ export default function Auth() {
           <input className={inp} placeholder="Full name *" value={f.name} onChange={e => setF({ ...f, name: e.target.value })} />
         </>}
         <input className={inp} type="email" required placeholder="Email address" value={f.email} onChange={e => setF({ ...f, email: e.target.value })} />
-        <input className={inp} type="password" required placeholder="Password (6+ characters)" value={f.password} onChange={e => setF({ ...f, password: e.target.value })} />
-        <button disabled={busy} className="w-full bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white font-bold py-3.5 rounded-xl shadow-lg shadow-indigo-200">{busy ? 'Please wait…' : mode === 'signup' ? 'Sign up — it is free' : 'Sign in'}</button>
+        {mode !== 'forgot' && <input className={inp} type="password" required placeholder="Password (6+ characters)" value={f.password} onChange={e => setF({ ...f, password: e.target.value })} />}
+        <button disabled={busy} className="w-full bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white font-bold py-3.5 rounded-xl shadow-lg shadow-indigo-200">{busy ? 'Please wait…' : mode === 'forgot' ? 'Send reset link' : mode === 'signup' ? 'Sign up — it is free' : 'Sign in'}</button>
       </form>
-      <div className="flex items-center gap-3 my-5"><span className="flex-1 h-px bg-slate-200" /><span className="text-xs text-slate-400">or</span><span className="flex-1 h-px bg-slate-200" /></div>
+      {mode === 'login' && <p className="text-center text-sm mt-3"><button className="font-semibold text-indigo-700" onClick={() => { setErr(''); setMsg(''); setMode('forgot'); }}>Forgot password?</button></p>}
+      {mode !== 'forgot' && <><div className="flex items-center gap-3 my-5"><span className="flex-1 h-px bg-slate-200" /><span className="text-xs text-slate-400">or</span><span className="flex-1 h-px bg-slate-200" /></div>
       <button onClick={() => signInWithGoogle('LearnLive')} className="w-full bg-white border-2 border-slate-200 hover:border-slate-300 font-bold py-3 rounded-xl text-sm">Continue with Google</button>
       {aura && mode === 'login' && !faceMode && <button onClick={() => setFaceMode(true)} className="w-full mt-2.5 bg-slate-900 hover:bg-slate-800 text-white font-bold py-3 rounded-xl text-sm inline-flex items-center justify-center gap-2" data-face-login><ScanFace size={17} /> Sign in with my face</button>}
-      {aura && mode === 'login' && faceMode && <FaceLogin cfg={aura} email={f.email} onCancel={() => setFaceMode(false)} onSignedIn={() => { playSignInSound(); nav('/face-check'); }} />}
-      <p className="text-center text-sm text-slate-500 mt-5">{mode === 'signup' ? <>Already have an account? <button className="font-bold text-indigo-700" onClick={() => setMode('login')}>Sign in</button></> : <>New to LearnLive? <button className="font-bold text-indigo-700" onClick={() => setMode('signup')}>Create a free account</button></>}</p>
+      {aura && mode === 'login' && faceMode && <FaceLogin cfg={aura} email={f.email} onCancel={() => setFaceMode(false)} onSignedIn={() => { playSignInSound(); nav('/face-check'); }} />}</>}
+      <p className="text-center text-sm text-slate-500 mt-5">{mode === 'forgot' ? <>Remembered it? <button className="font-bold text-indigo-700" onClick={() => { setErr(''); setMsg(''); setMode('login'); }}>Sign in</button></> : mode === 'signup' ? <>Already have an account? <button className="font-bold text-indigo-700" onClick={() => setMode('login')}>Sign in</button></> : <>New to LearnLive? <button className="font-bold text-indigo-700" onClick={() => setMode('signup')}>Create a free account</button></>}</p>
     </div></div>
   </div>;
 }

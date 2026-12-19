@@ -1,6 +1,6 @@
 import { createContext, useContext, useState, useEffect } from 'react';
 import supabase, { supabaseConfigured } from '../lib/supabase';
-import { api } from '../lib/api';
+import { api, setSessionToken } from '../lib/api';
 
 const Ctx = createContext<any>({ user: null, profile: null, loading: true, refreshProfile: async () => {}, signOut: async () => {} });
 
@@ -31,6 +31,7 @@ export function AuthProvider({ children }: any) {
       try {
         const { data: { session } } = await supabase.auth.getSession();
         if (!active) return;
+        setSessionToken(session?.access_token ?? null);
         setUser(session?.user ?? null);
         await ensureProfile(session?.user ?? null);
       } catch (e) { console.error(e); }
@@ -39,6 +40,7 @@ export function AuthProvider({ children }: any) {
     loadSession();
     const { data: { subscription } } = supabase.auth.onAuthStateChange(async (_e, session) => {
       if (!active) return;
+      setSessionToken(session?.access_token ?? null);
       setUser(session?.user ?? null);
       await ensureProfile(session?.user ?? null);
       setLoading(false);
@@ -49,6 +51,7 @@ export function AuthProvider({ children }: any) {
   const refreshProfile = async () => { if (user && supabaseConfigured) await ensureProfile(user); };
   const signOut = async () => {
     if (supabaseConfigured) await supabase.auth.signOut();
+    setSessionToken(null);
     setUser(null);
     setProfile(null);
   };
