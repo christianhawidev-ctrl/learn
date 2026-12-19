@@ -22,3 +22,9 @@ aurascan/.venv/
 .DS_Store
 .vscode/
 .idea/
+
+# Android release signing material (never commit)
+keystore.properties
+*.keystore
+*.jks
+android/keystore.properties

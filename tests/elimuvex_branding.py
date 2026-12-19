@@ -95,10 +95,19 @@ check("vision logo.svg is ELIMUVEX mark", 'aria-label="ELIMUVEX"' in read("auras
 # --- Android ----------------------------------------------------------------
 strings = read("android/app/src/main/res/values/strings.xml")
 check("Android app_name is ELIMUVEX", "<string name=\"app_name\">ELIMUVEX</string>" in strings)
+check("Android activity title is ELIMUVEX", "<string name=\"title_activity_main\">ELIMUVEX</string>" in strings)
 check("Android applicationId preserved", 'applicationId "com.learnlive.app"' in read("android/app/build.gradle"))
+manifest = read("android/app/src/main/AndroidManifest.xml")
+check("Android deep-link scheme configured", 'android:scheme="elimuvex"' in manifest)
+check("Android release signing reads keystore.properties", "keystore.properties" in read("android/app/build.gradle"))
+check("launcher background is brand indigo", "#4F46E5" in read("android/app/src/main/res/values/ic_launcher_background.xml"))
 cap = read("capacitor.config.ts")
 check("Capacitor appName is ELIMUVEX", "appName: 'ELIMUVEX'" in cap)
 check("Capacitor appId preserved", "appId: 'com.learnlive.app'" in cap)
+for p in ("android/app/src/main/res/mipmap-xhdpi/ic_launcher.png",
+          "android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png",
+          "android/app/src/main/res/drawable-port-xhdpi/splash.png"):
+    check(f"Android asset present: {p}", (ROOT / p).read_bytes()[:8].startswith(b"\x89PNG"))
 
 # --- Brand assets -----------------------------------------------------------
 for p in ("public/icons/icon-192.png", "public/icons/icon-512.png",
