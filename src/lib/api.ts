@@ -7,11 +7,24 @@ export function apiUrl(path: string): string {
   return `${API_PREFIX}${path}` || path;
 }
 
+// Session token cache. AuthContext feeds it from the session object handed to
+// loadSession / onAuthStateChange — we deliberately never call
+// supabase.auth.getSession() from inside auth callbacks (known deadlock
+// risk in auth-js lock handling).
+let sessionToken: string | null = null;
+export function setSessionToken(token: string | null) {
+  sessionToken = token || null;
+}
+
+function authHeaders(): Record<string, string> {
+  return sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {};
+}
+
 export async function api(path: string, options: any = {}) {
   const { headers, ...rest } = options;
   const res = await fetch(apiUrl(path), {
     ...rest,
-    headers: { 'Content-Type': 'application/json', ...(headers || {}) },
+    headers: { 'Content-Type': 'application/json', ...authHeaders(), ...(headers || {}) },
   });
   const data = await res.json().catch(() => null);
   if (!res.ok) throw new Error((data && data.error) || 'Something went wrong');
