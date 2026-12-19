@@ -21,7 +21,7 @@ export default function ResetPassword() {
     return (
       <div className="min-h-screen grid place-items-center bg-[#fbfbfe] p-5">
         <div className="max-w-md text-center">
-          <h1 className="text-2xl font-extrabold">LearnLive accounts are not configured</h1>
+          <h1 className="text-2xl font-extrabold">ELIMUVEX accounts are not configured</h1>
           <p className="text-slate-500 text-sm mt-2">Ask the site operator to connect Supabase first.</p>
           <Link to="/" className="inline-block mt-5 font-bold text-indigo-700">Back home</Link>
         </div>
@@ -60,7 +60,7 @@ export default function ResetPassword() {
       <div className="w-full max-w-md">
         <Link to="/" className="flex items-center gap-2 mb-6 justify-center">
           <span className="w-9 h-9 rounded-xl bg-indigo-600 text-white grid place-items-center"><GraduationCap size={20} /></span>
-          <span className="font-extrabold text-lg">LearnLive</span>
+          <span className="font-extrabold text-lg">ELIMUVEX</span>
         </Link>
         <div className="bg-white border border-slate-200 rounded-3xl p-6 shadow-sm">
           <h1 className="text-2xl font-extrabold">Choose a new password</h1>

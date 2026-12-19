@@ -10,7 +10,7 @@ interface State { hasError: boolean; message: string; }
 export default class ErrorBoundary extends Component<Props, State> {
   state: State = { hasError: false, message: '' };
   static getDerivedStateFromError(err: any): State { return { hasError: true, message: err?.message || 'Something went wrong.' }; }
-  componentDidCatch(err: any, info: any) { console.error('LearnLive crashed:', err, info); }
+  componentDidCatch(err: any, info: any) { console.error('ELIMUVEX crashed:', err, info); }
   render() {
     if (!this.state.hasError) return this.props.children;
     return (

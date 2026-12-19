@@ -163,7 +163,7 @@ def answer(phone, text, channel="sms"):
     s = core.get_settings()
     text = (text or "").strip()[:300]
     sw = is_sw(text, s)
-    org = s.get("org_name") or "AuraScan"
+    org = s.get("org_name") or "ELIMUVEX"
     who, people = identify(phone, s)
     tl = text.lower()
     if not who:
@@ -345,8 +345,8 @@ TEMPLATES = {
         "tpl_departure": "{name} ameondoka {org} saa {time}.",
         "tpl_late": "{name} amefika {org} AKICHELEWA saa {time}.",
         "tpl_absent": "{name} hajafika {org} leo ({date}). Tafadhali wasiliana nasi kama hili si la kawaida.",
-        "tpl_spoof": "TAHADHARI AuraScan {org}: uso bandia (picha/skrini) umeonyeshwa {camera} saa {time}, akijifanya {name}.",
-        "tpl_unknown": "TAHADHARI AuraScan {org}: mtu asiyejulikana {camera} saa {time}.",
+        "tpl_spoof": "TAHADHARI ELIMUVEX {org}: uso bandia (picha/skrini) umeonyeshwa {camera} saa {time}, akijifanya {name}.",
+        "tpl_unknown": "TAHADHARI ELIMUVEX {org}: mtu asiyejulikana {camera} saa {time}.",
         "tpl_rollcall": "DHARURA {org}: hesabu ya watu imeanza saa {time}. Watu {count} wa kuthibitishwa. Nendeni eneo la mkusanyiko.",
         "tpl_visitor": "{name} amefika mapokezi {org} kukuona (saa {time}).",
         "tpl_watch": "ORODHA YA UANGALIZI {org}: {name} ameonekana {camera} saa {time}. {reason}",
@@ -356,11 +356,11 @@ TEMPLATES = {
         "tpl_departure": "{name} left {org} at {time}.",
         "tpl_late": "{name} arrived LATE at {org} at {time}.",
         "tpl_absent": "{name} has not arrived at {org} today ({date}). Please contact us if this is unexpected.",
-        "tpl_spoof": "AuraScan ALERT {org}: fake face (photo/screen) shown at {camera} at {time}, posing as {name}.",
-        "tpl_unknown": "AuraScan ALERT {org}: unknown person at {camera} at {time}.",
+        "tpl_spoof": "ELIMUVEX ALERT {org}: fake face (photo/screen) shown at {camera} at {time}, posing as {name}.",
+        "tpl_unknown": "ELIMUVEX ALERT {org}: unknown person at {camera} at {time}.",
         "tpl_rollcall": "EMERGENCY at {org}: roll call started at {time}. {count} people to account for. Go to the assembly point.",
         "tpl_visitor": "{name} has arrived at {org} reception to see you ({time}).",
-        "tpl_watch": "AuraScan WATCHLIST {org}: {name} seen at {camera} at {time}. {reason}",
+        "tpl_watch": "ELIMUVEX WATCHLIST {org}: {name} seen at {camera} at {time}. {reason}",
     },
 }
 

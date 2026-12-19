@@ -48,8 +48,8 @@ core.DEFAULT_SETTINGS.update({
     "tpl_departure": "{name} left {org} at {time}.",
     "tpl_late": "{name} arrived LATE at {org} at {time}.",
     "tpl_absent": "{name} has not arrived at {org} today ({date}). Please contact us if this is unexpected.",
-    "tpl_spoof": "AuraScan ALERT {org}: fake face (photo/screen) shown at {camera} at {time}, posing as {name}.",
-    "tpl_unknown": "AuraScan ALERT {org}: unknown person at {camera} at {time}.",
+    "tpl_spoof": "ELIMUVEX ALERT {org}: fake face (photo/screen) shown at {camera} at {time}, posing as {name}.",
+    "tpl_unknown": "ELIMUVEX ALERT {org}: unknown person at {camera} at {time}.",
     "tpl_rollcall": "EMERGENCY at {org}: roll call started at {time}. {count} people to account for. Go to the assembly point.",
 })
 core.SECRET_SETTING_KEYS |= {"at_api_key", "tw_token", "wa_token"}
@@ -461,7 +461,7 @@ def test_message(b: TestIn, user=Depends(core.admin_only)):
     if len(to) < 10:
         raise HTTPException(400, "Enter a full phone number, e.g. 0712 345 678")
     s = core.get_settings()
-    body = b.message or fill("Test message from AuraScan at {org} ({time}). Messages are working.")
+    body = b.message or fill("Test message from ELIMUVEX at {org} ({time}). Messages are working.")
     try:
         ref, cost = (send_whatsapp if b.channel == "whatsapp" else send_sms)(s, to, body)
     except Exception as e:

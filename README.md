@@ -1,4 +1,4 @@
-# LearnLive + AuraScan
+# ELIMUVEX
 
 This repository combines **[LearnLive](https://github.com/xchristheofficial/LearnLive)** and **[AuraScan](https://github.com/aurascan-global/aurascan)** into one runnable project.
 

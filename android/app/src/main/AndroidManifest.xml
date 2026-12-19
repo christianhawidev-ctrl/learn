@@ -22,6 +22,16 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
+            <!-- Deep links: elimuvex://… opens the app (e.g. elimuvex://bridge?grant=…).
+                 Keep the scheme lowercase; hosts can be added later with android:autoVerify
+                 once a public domain is configured for this deployment. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="elimuvex" />
+            </intent-filter>
+
         </activity>
 
         <provider

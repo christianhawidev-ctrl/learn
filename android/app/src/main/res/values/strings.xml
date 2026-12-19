@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
 <resources>
-    <string name="app_name">LearnLive</string>
-    <string name="title_activity_main">LearnLive</string>
+    <string name="app_name">ELIMUVEX</string>
+    <string name="title_activity_main">ELIMUVEX</string>
     <string name="package_name">com.learnlive.app</string>
     <string name="custom_url_scheme">com.learnlive.app</string>
 </resources>

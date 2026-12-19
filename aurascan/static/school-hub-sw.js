@@ -1,7 +1,7 @@
 /* School Hub scoped app shell. Private API responses and submissions are never cached. */
-const VERSION = 'school-hub-v1';
+const VERSION = 'school-hub-v2';
 const SHELL = ['/school-hub/', '/static/school-hub.css', '/static/school-hub.js', '/static/logo.svg', '/school-hub-manifest.webmanifest'];
-const OFFLINE = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>School Hub · offline</title><body style="margin:0;min-height:100vh;display:grid;place-items:center;font-family:system-ui,sans-serif;background:#f5f7fb;color:#172033;text-align:center;padding:24px"><main><h1>School Hub is offline</h1><p style="color:#667085;max-width:440px;line-height:1.6">The app shell is available, but private school records are not cached. Reconnect to sign in and synchronize. No pending action has been marked as saved.</p></main></body></html>`;
+const OFFLINE = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ELIMUVEX Campus · offline</title><body style="margin:0;min-height:100vh;display:grid;place-items:center;font-family:system-ui,sans-serif;background:#f5f7fb;color:#172033;text-align:center;padding:24px"><main><h1>ELIMUVEX Campus is offline</h1><p style="color:#667085;max-width:440px;line-height:1.6">The app shell is available, but private school records are not cached. Reconnect to sign in and synchronize. No pending action has been marked as saved.</p></main></body></html>`;
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(VERSION).then(cache => cache.addAll(SHELL).catch(() => {})).then(() => self.skipWaiting()));
 });

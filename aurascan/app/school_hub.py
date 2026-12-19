@@ -325,6 +325,33 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_sh_entries_timetable ON sh_timetable_entries(timetable_id);
             CREATE INDEX IF NOT EXISTS idx_sh_notifications_user ON sh_notifications(user_id, read_at);
             CREATE UNIQUE INDEX IF NOT EXISTS ux_sh_notifications_event_key ON sh_notifications(event_key);
+            CREATE TABLE IF NOT EXISTS sh_identity_links(
+                id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL, sh_user_id INTEGER NOT NULL,
+                ll_user_id TEXT NOT NULL, ll_email TEXT DEFAULT '', linked_at TEXT, unlinked_at TEXT,
+                UNIQUE(school_id, sh_user_id));
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_sh_identity_links_active
+                ON sh_identity_links(school_id, ll_user_id) WHERE unlinked_at IS NULL;
+            CREATE TABLE IF NOT EXISTS sh_bridge_grants(
+                jti TEXT PRIMARY KEY, user_id INTEGER NOT NULL, school_id INTEGER NOT NULL,
+                purpose TEXT NOT NULL DEFAULT 'bridge', expires_at REAL NOT NULL,
+                created_at TEXT, used_at TEXT);
+            CREATE INDEX IF NOT EXISTS idx_sh_bridge_grants_user ON sh_bridge_grants(user_id, created_at);
+            CREATE TABLE IF NOT EXISTS sh_admissions(
+                id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL,
+                applicant_name TEXT NOT NULL, dob TEXT DEFAULT '',
+                guardian_name TEXT DEFAULT '', guardian_phone TEXT DEFAULT '',
+                guardian_email TEXT DEFAULT '', previous_school TEXT DEFAULT '',
+                class_applying INTEGER DEFAULT 0, notes TEXT DEFAULT '',
+                status TEXT DEFAULT 'submitted', submitted_at TEXT,
+                updated_at TEXT, updated_by INTEGER);
+            CREATE INDEX IF NOT EXISTS idx_sh_admissions_school ON sh_admissions(school_id, status);
+            CREATE TABLE IF NOT EXISTS sh_lesson_plans(
+                id INTEGER PRIMARY KEY, school_id INTEGER NOT NULL, class_id INTEGER NOT NULL,
+                subject TEXT NOT NULL, term_id INTEGER DEFAULT 0, academic_year TEXT DEFAULT '',
+                week_label TEXT DEFAULT '', objective TEXT DEFAULT '', activities TEXT DEFAULT '',
+                reflection TEXT DEFAULT '', status TEXT DEFAULT 'draft',
+                created_by INTEGER, created_at TEXT, updated_at TEXT);
+            CREATE INDEX IF NOT EXISTS idx_sh_lesson_plans_school ON sh_lesson_plans(school_id, class_id, status);
             """
         )
         # CREATE TABLE IF NOT EXISTS does not add columns to an existing school hub.
@@ -1533,6 +1560,505 @@ def logout(request: Request, user=Depends(school_user)):
 @router.get("/me")
 def me(user=Depends(school_user)):
     return {"user": user, "school": {"id": user["school_id"], "name": user["school_name"], "slug": user["school_slug"]}}
+
+
+# ---------------------------------------------------------------------------
+# Cross-system identity (ELIMUVEX Campus <-> ELIMUVEX Learning).
+#
+# LINKING is two-sided and explicit (never by unverified email alone):
+#   1. Learning user (Supabase session, email CONFIRMED) asks the LearnLive
+#      server for a single-use pairing code (POST /api/auth pair-start).
+#   2. The same human signs in here and submits the code; this server calls
+#      the LearnLive server (pair-accept) which proves this hub session by
+#      calling back GET /me with the caller's token, then returns the
+#      verified Learning identity, which we store in sh_identity_links.
+#
+# SIGN-IN (bridge): the browser carries a single-use, 2-minute signed grant
+# to /learnlive/?bridge=…; the LearnLive server redeems it and, ONLY for an
+# already-linked account, hands back a one-time magic-link token the SPA
+# exchanges for a normal session.  Unlinked -> needs_link (no auto-link).
+#
+# NO passwords, NO Supabase keys and NO long-lived cross-system tokens are
+# ever stored here.  All tables are additive and reversible.
+# ---------------------------------------------------------------------------
+_BRIDGE_TTL = 120  # seconds a grant / bind token stays valid
+_BRIDGE_RATE: dict = {}
+
+
+def _rate_ok(kind: str, key: str, limit: int, window: float = 60.0) -> bool:
+    now = time.time()
+    bucket = _BRIDGE_RATE.setdefault(f"{kind}:{key}", [])
+    bucket[:] = [t for t in bucket if now - t < window]
+    if len(bucket) >= limit:
+        return False
+    bucket.append(now)
+    return True
+
+
+def _bridge_secret() -> bytes:
+    """Server-local secret used only to sign 2-minute cross-system grants."""
+    path = core.DATA / "bridge_secret"
+    try:
+        existing = path.read_bytes().strip()
+        if len(existing) >= 32:
+            return existing
+    except FileNotFoundError:
+        pass
+    secret = secrets.token_hex(32).encode()
+    try:
+        path.write_bytes(secret)
+        path.chmod(0o600)
+    except OSError:
+        pass  # read-only data dir: in-memory secret until restart (grants are 2 min anyway)
+    return secret
+
+
+def _bridge_sign(payload: dict) -> str:
+    raw = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).rstrip(b"=")
+    mac = hmac.new(_bridge_secret(), raw, hashlib.sha256).digest()
+    sig = base64.urlsafe_b64encode(mac).rstrip(b"=")
+    return "v1." + raw.decode() + "." + sig.decode()
+
+
+def _bridge_verify(token: str) -> Optional[dict]:
+    try:
+        ver, raw, sig = token.split(".")
+        if ver != "v1":
+            return None
+        raw_b = raw.encode()
+        expect = base64.urlsafe_b64encode(
+            hmac.new(_bridge_secret(), raw_b, hashlib.sha256).digest()
+        ).rstrip(b"=")
+        if not hmac.compare_digest(expect, sig.encode()):
+            return None
+        payload = json.loads(base64.urlsafe_b64decode(raw_b + b"=" * (-len(raw_b) % 4)))
+        if payload.get("typ") not in ("bridge", "bind"):
+            return None
+        if int(payload.get("exp") or 0) < time.time():
+            return None
+        return payload
+    except Exception:
+        return None
+
+
+@router.post("/identity/bridge-grant")
+def bridge_grant(user: dict = Depends(school_user)):
+    """Issue a single-use sign-in grant for this school account (2 min, rate-limited)."""
+    if not _rate_ok("grant", f"{user['school_id']}:{user['id']}", 10):
+        raise HTTPException(429, "Too many sign-in links requested — wait a minute")
+    jti = secrets.token_urlsafe(18)
+    exp = time.time() + _BRIDGE_TTL
+    with core.db() as c:
+        c.execute("DELETE FROM sh_bridge_grants WHERE expires_at < ?", (time.time() - 3600,))
+        c.execute(
+            "INSERT INTO sh_bridge_grants(jti,user_id,school_id,purpose,expires_at,created_at) VALUES(?,?,?,?,?,?)",
+            (jti, user["id"], user["school_id"], "bridge", exp, core.now_iso()),
+        )
+    grant = _bridge_sign({"v": 1, "typ": "bridge", "uid": user["id"], "sid": user["school_id"],
+                         "exp": int(exp), "jti": jti})
+    return {"grant": grant, "expires_in": _BRIDGE_TTL}
+
+
+@router.post("/identity/consume-grant")
+def consume_grant(request: Request, payload: dict = Body(...)):
+    """Redeem a grant (called by the LearnLive server, single use, rate-limited)."""
+    fwd = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    client = fwd or (request.client.host if request.client else "local")
+    if not _rate_ok("consume", client[:64], 30):
+        raise HTTPException(429, "Too many attempts — wait a minute")
+    p = _bridge_verify(str(payload.get("grant") or ""))
+    if not p or p.get("typ") != "bridge":
+        raise HTTPException(400, "Invalid or expired sign-in link")
+    jti = str(p.get("jti") or "")
+    with core.db() as c:
+        row = c.execute("SELECT * FROM sh_bridge_grants WHERE jti=?", (jti,)).fetchone()
+        if not row or row["used_at"]:
+            raise HTTPException(400, "This sign-in link was already used")
+        if row["expires_at"] < time.time():
+            raise HTTPException(400, "This sign-in link expired")
+        if row["user_id"] != p.get("uid") or row["school_id"] != p.get("sid"):
+            raise HTTPException(400, "Invalid or expired sign-in link")
+        c.execute("UPDATE sh_bridge_grants SET used_at=? WHERE jti=?", (core.now_iso(), jti))
+        user = c.execute(
+            "SELECT * FROM sh_users WHERE id=? AND school_id=? AND active=1",
+            (p["uid"], p["sid"]),
+        ).fetchone()
+        if not user:
+            raise HTTPException(400, "This school account is no longer active")
+        school = c.execute("SELECT name FROM sh_schools WHERE id=?", (user["school_id"],)).fetchone()
+        link = c.execute(
+            "SELECT * FROM sh_identity_links WHERE school_id=? AND sh_user_id=? AND unlinked_at IS NULL",
+            (user["school_id"], user["id"]),
+        ).fetchone()
+        _audit(c, {"school_id": user["school_id"], "id": user["id"]}, "Bridge sign-in grant consumed", "")
+    return {
+        "identity": {
+            "user_id": user["id"], "school_id": user["school_id"],
+            "username": user["username"], "full_name": user["full_name"],
+            "email": (user["email"] or "").strip(), "role": user["role"],
+            "role_label": ROLE_LABELS.get(user["role"], user["position"] or "Staff"),
+            "school_name": school["name"] if school else "",
+        },
+        "linked_ll_user_id": link["ll_user_id"] if link else None,
+    }
+
+
+@router.post("/identity/pair-with-learning")
+def pair_with_learning(request: Request, payload: dict = Body(...), user: dict = Depends(school_user)):
+    """Two-sided pairing: Learning issued a code to a CONFIRMED account; this
+    signed-in hub user redeems it.  The LearnLive server validates the code
+    AND proves this hub session by calling back GET /me with our token, so a
+    link is only ever created from two independently authenticated sessions."""
+    if not _rate_ok("pair", f"{user['school_id']}:{user['id']}", 5):
+        raise HTTPException(429, "Too many pairing attempts — wait a minute")
+    code = str(payload.get("code") or "").strip().upper()
+    if not re.fullmatch(r"[A-Z2-9]{8}", code):
+        raise HTTPException(400, "Enter the 8-character code shown in ELIMUVEX Learning")
+    learn_url = (os.environ.get("LEARNLIVE_INTERNAL_URL") or "http://127.0.0.1:3000").rstrip("/")
+    hub_token = _request_token(request)
+    try:
+        import urllib.error
+        import urllib.request
+        body = json.dumps({"action": "pair-accept", "code": code, "hub_token": hub_token}).encode()
+        req = urllib.request.Request(
+            f"{learn_url}/api/auth", data=body,
+            headers={"content-type": "application/json"}, method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            result = json.loads(resp.read().decode() or "{}")
+            status = resp.status
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = json.loads(e.read().decode() or "{}").get("error", "")
+        except Exception:
+            pass
+        raise HTTPException(400, detail or "Pairing failed — check the code and try again")
+    except Exception:
+        raise HTTPException(502, "ELIMUVEX Learning server is not reachable for pairing")
+    if status != 200 or not result.get("ok"):
+        raise HTTPException(400, str(result.get("error") or "Pairing failed"))
+    if result.get("hub_user_id") != user["id"] or result.get("hub_school_id") != user["school_id"]:
+        raise HTTPException(400, "Pairing session mismatch — try again")
+    ll_user_id = str(result.get("ll_user_id") or "").strip().lower()
+    ll_email = str(result.get("ll_email") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", ll_user_id):
+        raise HTTPException(400, "Pairing returned an invalid learning account")
+    with core.db() as c:
+        now = core.now_iso()
+        # One Learning account may be linked to only one active profile per school.
+        c.execute(
+            "UPDATE sh_identity_links SET unlinked_at=? WHERE school_id=? AND ll_user_id=? AND sh_user_id<>?",
+            (now, user["school_id"], ll_user_id, user["id"]),
+        )
+        c.execute(
+            """INSERT INTO sh_identity_links(school_id, sh_user_id, ll_user_id, ll_email, linked_at, unlinked_at)
+               VALUES(?,?,?,?,?,NULL)
+               ON CONFLICT(school_id, sh_user_id) DO UPDATE SET
+                 ll_user_id=excluded.ll_user_id, ll_email=excluded.ll_email,
+                 linked_at=excluded.linked_at, unlinked_at=NULL""",
+            (user["school_id"], user["id"], ll_user_id, ll_email, now),
+        )
+        _audit(c, {"school_id": user["school_id"], "id": user["id"]},
+               "ELIMUVEX Learning account paired", ll_email)
+    return {"linked": True, "ll_email": ll_email}
+
+
+@router.get("/identity/link-status")
+def link_status(user: dict =Depends(school_user)):
+    with core.db() as c:
+        link = c.execute(
+            "SELECT ll_user_id, ll_email, linked_at FROM sh_identity_links "
+            "WHERE school_id=? AND sh_user_id=? AND unlinked_at IS NULL",
+            (user["school_id"], user["id"]),
+        ).fetchone()
+    return {"linked": bool(link),
+            "ll_user_id": link["ll_user_id"] if link else None,
+            "ll_email": link["ll_email"] if link else None,
+            "linked_at": link["linked_at"] if link else None}
+
+
+@router.post("/identity/unlink")
+def unlink_identity(user: dict = Depends(school_user)):
+    with core.db() as c:
+        c.execute(
+            "UPDATE sh_identity_links SET unlinked_at=? WHERE school_id=? AND sh_user_id=? AND unlinked_at IS NULL",
+            (core.now_iso(), user["school_id"], user["id"]),
+        )
+        _audit(c, {"school_id": user["school_id"], "id": user["id"]},
+               "ELIMUVEX Learning account unlinked", "")
+    return {"linked": False}
+
+
+# ---------------------------------------------------------------------------
+# Admissions — applicant pipeline (submitted -> shortlisted -> interview ->
+# accepted -> enrolled, with waitlist/reject branches).  Leadership/people
+# managers only; every transition is audited; terminal states cannot reopen.
+# ---------------------------------------------------------------------------
+ADMISSION_STATUSES = {"submitted", "shortlisted", "interview", "waitlisted", "accepted", "enrolled", "rejected"}
+ADMISSION_TRANSITIONS = {
+    "submitted": {"shortlisted", "interview", "waitlisted", "rejected"},
+    "shortlisted": {"interview", "accepted", "waitlisted", "rejected"},
+    "interview": {"accepted", "waitlisted", "rejected"},
+    "waitlisted": {"shortlisted", "interview", "accepted", "rejected"},
+    "accepted": {"enrolled", "rejected"},
+    "enrolled": set(),
+    "rejected": set(),
+}
+
+
+def _can_manage_admissions(user: dict) -> bool:
+    return _is_leadership(user) or _can_manage_users(user)
+
+
+@router.get("/admissions")
+def list_admissions(user: dict = Depends(school_user)):
+    if not _can_manage_admissions(user):
+        raise HTTPException(403, "Only school leadership can view admissions")
+    with core.db() as c:
+        rows = [dict(r) for r in c.execute(
+            "SELECT * FROM sh_admissions WHERE school_id=? ORDER BY updated_at DESC, id DESC",
+            (user["school_id"],),
+        )]
+        for r in rows:
+            r["class_name"] = ""
+            if r.get("class_applying"):
+                cls = c.execute("SELECT name FROM sh_classes WHERE id=? AND school_id=?",
+                                (r["class_applying"], user["school_id"])).fetchone()
+                r["class_name"] = cls["name"] if cls else ""
+    return {"admissions": rows}
+
+
+@router.post("/admissions", status_code=201)
+def create_admission(payload: dict = Body(...), user: dict = Depends(school_user)):
+    if not _can_manage_admissions(user):
+        raise HTTPException(403, "Only school leadership can record applicants")
+    name = str(payload.get("applicant_name") or "").strip()
+    if len(name) < 2:
+        raise HTTPException(400, "Enter the applicant's full name")
+    try:
+        class_id = int(payload.get("class_applying") or 0)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Choose a valid class")
+    with core.db() as c:
+        if class_id:
+            _class_row(c, user["school_id"], class_id)
+        now = core.now_iso()
+        aid = c.execute(
+            """INSERT INTO sh_admissions(school_id, applicant_name, dob, guardian_name,
+               guardian_phone, guardian_email, previous_school, class_applying, notes,
+               status, submitted_at, updated_at, updated_by)
+               VALUES(?,?,?,?,?,?,?,?,?,'submitted',?,?,?)""",
+            (user["school_id"], name[:120], str(payload.get("dob") or "")[:40],
+             str(payload.get("guardian_name") or "")[:120], str(payload.get("guardian_phone") or "")[:40],
+             str(payload.get("guardian_email") or "")[:160], str(payload.get("previous_school") or "")[:160],
+             class_id, str(payload.get("notes") or "")[:2000], now, now, user["id"]),
+        ).lastrowid
+        _audit(c, {"school_id": user["school_id"], "id": user["id"]}, "Admission recorded", f"{name} (#{aid})")
+        row = c.execute("SELECT * FROM sh_admissions WHERE id=? AND school_id=?", (aid, user["school_id"])).fetchone()
+    return {"admission": dict(row)}
+
+
+@router.patch("/admissions/{aid}")
+def update_admission(aid: int, payload: dict = Body(...), user: dict = Depends(school_user)):
+    if not _can_manage_admissions(user):
+        raise HTTPException(403, "Only school leadership can update applicants")
+    with core.db() as c:
+        row = c.execute("SELECT * FROM sh_admissions WHERE id=? AND school_id=?",
+                        (aid, user["school_id"])).fetchone()
+        if not row:
+            raise HTTPException(404, "Applicant not found")
+        now = core.now_iso()
+        if "status" in payload:
+            new_status = str(payload.get("status") or "").strip().lower()
+            if new_status not in ADMISSION_STATUSES:
+                raise HTTPException(400, "Unknown admissions status")
+            allowed = ADMISSION_TRANSITIONS.get(row["status"], set())
+            if new_status not in allowed:
+                raise HTTPException(409, f"Cannot move an applicant from {row['status']} to {new_status}")
+            c.execute("UPDATE sh_admissions SET status=?, updated_at=?, updated_by=? WHERE id=? AND school_id=?",
+                      (new_status, now, user["id"], aid, user["school_id"]))
+            _audit(c, {"school_id": user["school_id"], "id": user["id"]},
+                   "Admission status changed", f"{row['applicant_name']}: {row['status']} -> {new_status}")
+        # Editable fields before enrollment (name/guardian/notes corrections).
+        if row["status"] not in {"enrolled", "rejected"} and any(
+                k in payload for k in ("applicant_name", "guardian_name", "guardian_phone", "guardian_email", "notes", "previous_school", "dob", "class_applying")):
+            name = str(payload.get("applicant_name", row["applicant_name"]) or "").strip()
+            if len(name) < 2:
+                raise HTTPException(400, "Enter the applicant's full name")
+            try:
+                class_id = int(payload.get("class_applying", row["class_applying"]) or 0)
+            except (TypeError, ValueError):
+                raise HTTPException(400, "Choose a valid class")
+            if class_id:
+                _class_row(c, user["school_id"], class_id)
+            c.execute(
+                """UPDATE sh_admissions SET applicant_name=?, dob=?, guardian_name=?, guardian_phone=?,
+                   guardian_email=?, previous_school=?, class_applying=?, notes=?, updated_at=?, updated_by=?
+                   WHERE id=? AND school_id=?""",
+                (name[:120], str(payload.get("dob", row["dob"]) or "")[:40],
+                 str(payload.get("guardian_name", row["guardian_name"]) or "")[:120],
+                 str(payload.get("guardian_phone", row["guardian_phone"]) or "")[:40],
+                 str(payload.get("guardian_email", row["guardian_email"]) or "")[:160],
+                 str(payload.get("previous_school", row["previous_school"]) or "")[:160],
+                 class_id, str(payload.get("notes", row["notes"]) or "")[:2000],
+                 now, user["id"], aid, user["school_id"]),
+            )
+            _audit(c, {"school_id": user["school_id"], "id": user["id"]},
+                   "Admission record edited", row["applicant_name"])
+        updated = c.execute("SELECT * FROM sh_admissions WHERE id=? AND school_id=?",
+                            (aid, user["school_id"])).fetchone()
+    return {"admission": dict(updated)}
+
+
+# ---------------------------------------------------------------------------
+# Lesson plans — teachers draft & submit, leadership approves.  Students only
+# ever see APPROVED plans for classes they are enrolled in.
+# ---------------------------------------------------------------------------
+LESSON_STATUSES = {"draft", "submitted", "approved"}
+
+
+def _is_lesson_writer(user: dict) -> bool:
+    return user["role"] in TEACHER_ROLES or _is_leadership(user) or _can_manage_users(user)
+
+
+@router.get("/lesson-plans")
+def list_lesson_plans(user: dict = Depends(school_user)):
+    with core.db() as c:
+        if user["role"] == "student":
+            enrolled = [r[0] for r in c.execute(
+                "SELECT class_id FROM sh_enrollments WHERE school_id=? AND student_id=? AND active=1",
+                (user["school_id"], user["id"]),
+            )]
+            if not enrolled:
+                return {"lesson_plans": []}
+            marks = ",".join("?" for _ in enrolled)
+            rows = c.execute(
+                f"""SELECT * FROM sh_lesson_plans WHERE school_id=? AND status='approved'
+                    AND class_id IN ({marks}) ORDER BY updated_at DESC LIMIT 200""",
+                [user["school_id"], *enrolled],
+            )
+        elif user["role"] in PARENT_ROLES:
+            return {"lesson_plans": []}
+        elif _is_leadership(user) or _can_manage_users(user) or _has_permission(user, "view_all"):
+            rows = c.execute(
+                "SELECT * FROM sh_lesson_plans WHERE school_id=? ORDER BY updated_at DESC LIMIT 500",
+                (user["school_id"],),
+            )
+        else:
+            class_ids = _visible_class_ids(c, user)
+            if not class_ids:
+                return {"lesson_plans": []}
+            marks = ",".join("?" for _ in class_ids)
+            rows = c.execute(
+                f"""SELECT * FROM sh_lesson_plans WHERE school_id=? AND class_id IN ({marks})
+                    ORDER BY updated_at DESC LIMIT 500""",
+                [user["school_id"], *class_ids],
+            )
+        plans = []
+        for r in rows:
+            d = dict(r)
+            cls = c.execute("SELECT name FROM sh_classes WHERE id=? AND school_id=?",
+                            (d["class_id"], user["school_id"])).fetchone()
+            d["class_name"] = cls["name"] if cls else ""
+            creator = c.execute("SELECT full_name FROM sh_users WHERE id=? AND school_id=?",
+                                (d.get("created_by") or 0, user["school_id"])).fetchone()
+            d["created_by_name"] = creator["full_name"] if creator else ""
+            plans.append(d)
+    return {"lesson_plans": plans}
+
+
+@router.post("/lesson-plans", status_code=201)
+def create_lesson_plan(payload: dict = Body(...), user: dict = Depends(school_user)):
+    if not _is_lesson_writer(user):
+        raise HTTPException(403, "Only teachers and leadership can create lesson plans")
+    subject = str(payload.get("subject") or "").strip()
+    if len(subject) < 2:
+        raise HTTPException(400, "Enter a subject")
+    try:
+        class_id = int(payload.get("class_id") or 0)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Choose a valid class")
+    with core.db() as c:
+        _class_row(c, user["school_id"], class_id)
+        if not (_is_leadership(user) or _can_manage_users(user) or _can_manage_class(c, user, class_id)):
+            raise HTTPException(403, "You can only create plans for classes you teach")
+        now = core.now_iso()
+        pid = c.execute(
+            """INSERT INTO sh_lesson_plans(school_id, class_id, subject, term_id, academic_year,
+               week_label, objective, activities, reflection, status, created_by, created_at, updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,'draft',?,?,?)""",
+            (user["school_id"], class_id, subject[:120],
+             int(payload.get("term_id") or 0), str(payload.get("academic_year") or "")[:40],
+             str(payload.get("week_label") or "")[:80], str(payload.get("objective") or "")[:2000],
+             str(payload.get("activities") or "")[:4000], str(payload.get("reflection") or "")[:4000],
+             user["id"], now, now),
+        ).lastrowid
+        _audit(c, {"school_id": user["school_id"], "id": user["id"]},
+               "Lesson plan created", f"{subject} (#{pid})")
+        row = c.execute("SELECT * FROM sh_lesson_plans WHERE id=? AND school_id=?",
+                        (pid, user["school_id"])).fetchone()
+    return {"lesson_plan": dict(row)}
+
+
+@router.patch("/lesson-plans/{pid}")
+def update_lesson_plan(pid: int, payload: dict = Body(...), user: dict = Depends(school_user)):
+    with core.db() as c:
+        row = c.execute("SELECT * FROM sh_lesson_plans WHERE id=? AND school_id=?",
+                        (pid, user["school_id"])).fetchone()
+        if not row:
+            raise HTTPException(404, "Lesson plan not found")
+        is_owner = row["created_by"] == user["id"]
+        is_approver = _is_leadership(user) or _can_manage_users(user)
+        if not (is_owner or is_approver):
+            raise HTTPException(403, "You can only change your own lesson plans")
+        now = core.now_iso()
+        if "status" in payload:
+            new_status = str(payload.get("status") or "").strip().lower()
+            if new_status not in LESSON_STATUSES:
+                raise HTTPException(400, "Unknown lesson plan status")
+            if new_status == "approved":
+                if not is_approver:
+                    raise HTTPException(403, "Only leadership can approve lesson plans")
+                if row["status"] not in {"draft", "submitted"}:
+                    raise HTTPException(409, f"Cannot approve a {row['status']} plan")
+            elif new_status == "submitted":
+                if not is_owner or row["status"] != "draft":
+                    raise HTTPException(409, "Only the owner can submit a draft plan")
+            elif new_status == "draft":
+                if not (is_owner and row["status"] == "submitted") and not is_approver:
+                    raise HTTPException(409, "Cannot return this plan to draft")
+            c.execute("UPDATE sh_lesson_plans SET status=?, updated_at=? WHERE id=? AND school_id=?",
+                      (new_status, now, pid, user["school_id"]))
+            _audit(c, {"school_id": user["school_id"], "id": user["id"]},
+                   "Lesson plan status changed", f"{row['subject']}: {row['status']} -> {new_status}")
+        if is_owner and row["status"] != "approved" and any(
+                k in payload for k in ("subject", "week_label", "objective", "activities", "reflection", "academic_year", "term_id", "class_id")):
+            try:
+                class_id = int(payload.get("class_id", row["class_id"]) or 0)
+            except (TypeError, ValueError):
+                raise HTTPException(400, "Choose a valid class")
+            _class_row(c, user["school_id"], class_id)
+            subject = str(payload.get("subject", row["subject"]) or "").strip()
+            if len(subject) < 2:
+                raise HTTPException(400, "Enter a subject")
+            c.execute(
+                """UPDATE sh_lesson_plans SET class_id=?, subject=?, term_id=?, academic_year=?,
+                   week_label=?, objective=?, activities=?, reflection=?, updated_at=?
+                   WHERE id=? AND school_id=?""",
+                (class_id, subject[:120], int(payload.get("term_id", row["term_id"]) or 0),
+                 str(payload.get("academic_year", row["academic_year"]) or "")[:40],
+                 str(payload.get("week_label", row["week_label"]) or "")[:80],
+                 str(payload.get("objective", row["objective"]) or "")[:2000],
+                 str(payload.get("activities", row["activities"]) or "")[:4000],
+                 str(payload.get("reflection", row["reflection"]) or "")[:4000],
+                 now, pid, user["school_id"]),
+            )
+            _audit(c, {"school_id": user["school_id"], "id": user["id"]},
+                   "Lesson plan edited", row["subject"])
+        updated = c.execute("SELECT * FROM sh_lesson_plans WHERE id=? AND school_id=?",
+                            (pid, user["school_id"])).fetchone()
+    return {"lesson_plan": dict(updated)}
 
 
 def _require_school_admin(user: dict):
@@ -4108,6 +4634,17 @@ def mark_attendance(payload: dict = Body(...), user=Depends(school_user)):
         student = _user_row(c, user["school_id"], student_id)
         if student["role"] != "student" or not _enrolled(c, user["school_id"], class_id, student_id):
             raise HTTPException(400, "Choose a student enrolled in this class")
+        # Optimistic concurrency: offline queues send the updated_at they last
+        # saw; if someone changed the mark since, refuse instead of silently
+        # overwriting (conflict stays visible and recoverable on the client).
+        expected = str(payload.get("expected_updated_at") or "").strip()
+        if expected:
+            current = c.execute(
+                "SELECT updated_at FROM sh_attendance WHERE class_id=? AND student_id=? AND day=?",
+                (class_id, student_id, day),
+            ).fetchone()
+            if current and current["updated_at"] and current["updated_at"] != expected:
+                raise HTTPException(409, "This attendance mark was changed by someone else since you loaded it")
         c.execute(
             """INSERT INTO sh_attendance(school_id,class_id,student_id,day,status,marked_by,updated_at) VALUES(?,?,?,?,?,?,?)
                ON CONFLICT(class_id,student_id,day) DO UPDATE SET status=excluded.status,marked_by=excluded.marked_by,updated_at=excluded.updated_at""",
