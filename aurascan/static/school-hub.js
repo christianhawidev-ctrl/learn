@@ -77,13 +77,55 @@ function allPeopleOptions(selected = '') {
 }
 function fileUrl(id) { return `${API}/submissions/${id}/file`; }
 
+// ---- offline queue (Phase 10) --------------------------------------------
+const offlineQ = (typeof ELIMUVEXQueue !== 'undefined') ? ELIMUVEXQueue.makeQueue({}) : null;
+function updateQueueChip() {
+  const chip = document.getElementById('queue-chip');
+  if (!chip || !offlineQ) return;
+  const n = offlineQ.pending().length, f = offlineQ.failed().length;
+  if (!n && !f) { chip.style.display = 'none'; return; }
+  chip.style.display = '';
+  chip.textContent = f ? `⚠ ${n} offline · ${f} failed` : `⏳ ${n} offline`;
+}
+async function syncOfflineQueue() {
+  if (!offlineQ || !navigator.onLine || !state.token || !offlineQ.pending().length) return null;
+  const headers = {'Content-Type':'application/json'};
+  headers.Authorization = `Bearer ${state.token}`; headers['X-Auth-Token'] = state.token;
+  const res = await offlineQ.flush((entry) => fetch(API + entry.url, {
+    method: entry.method, headers,
+    body: entry.body != null ? JSON.stringify(entry.body) : undefined,
+  }));
+  updateQueueChip();
+  if (res.synced) { toast(`${res.synced} offline change${res.synced > 1 ? 's' : ''} synced`); try { await load(); } catch { /* noop */ } }
+  if (res.failed) toast(`${res.failed} offline change${res.failed > 1 ? 's' : ''} rejected — open the sync queue to review`, 'error');
+  return res;
+}
+function openQueueModal() {
+  if (!offlineQ) return;
+  const p = offlineQ.pending(), f = offlineQ.failed();
+  const row = (e, failed) => `<div class="list-item"><div class="meta"><b>${esc(e.meta?.label || e.key)}</b><span>${esc(e.method)} ${esc(e.url)}</span>${failed ? badge(e.error, 'red') : badge('waiting to sync', 'amber')}</div><div class="actions">${failed ? `<button class="btn small" data-action="queue-retry" data-key="${esc(e.key)}">Retry</button><button class="btn small" data-action="queue-discard" data-key="${esc(e.key)}">Discard</button>` : `<button class="btn small" data-action="queue-discard" data-key="${esc(e.key)}">Discard</button>`}</div></div>`;
+  showModal('Offline sync queue', `<div class="modal-body"><p class="muted">Changes saved on this device while offline. They replay automatically when you reconnect; rejected ones stay here until you retry or discard them.</p>${p.length ? `<div class="list">${p.map((e) => row(e, false)).join('')}</div>` : '<p class="muted">No pending changes.</p>'}${f.length ? `<h3 style="margin-top:14px">Rejected</h3><div class="list">${f.map((e) => row(e, true)).join('')}</div>` : ''}<div class="form-actions"><button class="btn primary" data-action="queue-flush">Sync now</button><button class="btn" data-close-modal>Close</button></div></div>`);
+}
+window.addEventListener('online', () => { syncOfflineQueue().catch(() => {}); });
+
 async function api(path, options = {}) {
   const method = options.method || 'GET';
   const headers = {'Content-Type':'application/json'};
   if (state.token) { headers.Authorization = `Bearer ${state.token}`; headers['X-Auth-Token'] = state.token; }
   let response;
   try { response = await fetch(API + path, {method, headers, body:options.body !== undefined ? JSON.stringify(options.body) : undefined}); }
-  catch { throw new Error('You are offline or the server is unreachable. This change was not saved; reconnect and try again.'); }
+  catch {
+    // Permitted offline actions (attendance, lesson drafts) are queued,
+    // deduplicated and replayed when the connection returns — see
+    // offline-queue.js and docs/OFFLINE_SYNC.md.
+    if (options.offline && typeof ELIMUVEXQueue !== 'undefined') {
+      offlineQ.enqueue({ ...options.offline, method, url: path, body: options.body });
+      updateQueueChip();
+      toast('Offline — saved on this device. It will sync automatically when you reconnect.');
+      return { __queued: true };
+    }
+    throw new Error('You are offline or the server is unreachable. This change was not saved; reconnect and try again.');
+  }
   let data = null;
   try { data = await response.json(); } catch { data = null; }
   if (response.status === 401 && !['/login','/register-school'].includes(path)) {
@@ -100,7 +142,14 @@ function saveSession(result) {
 }
 async function logout() {
   try { if (state.token) await api('/logout', {method:'POST', body:{}}); } catch {}
-  state.token = ''; localStorage.removeItem('school_hub_token'); state.data = null; renderAuth();
+  state.token = ''; localStorage.removeItem('school_hub_token'); state.data = null;
+  // Shared-device hygiene: never leave the previous user's queued offline
+  // changes (attendance, drafts) visible or replayable by the next person.
+  try {
+    localStorage.removeItem(typeof ELIMUVEXQueue !== 'undefined' ? ELIMUVEXQueue.PENDING_KEY : 'elimuvex_offline_queue_v1');
+    localStorage.removeItem(typeof ELIMUVEXQueue !== 'undefined' ? ELIMUVEXQueue.FAILED_KEY : 'elimuvex_offline_failed_v1');
+  } catch { /* storage unavailable */ }
+  renderAuth();
 }
 
 function renderRecovery(token) {
@@ -284,7 +333,12 @@ function openLessonForm() {
     { name: 'activities', label: 'Activities & teaching methods', type: 'textarea' },
     { name: 'reflection', label: 'Reflection (after the lesson)', type: 'textarea' },
   ], async v => {
-    await api('/lesson-plans', { method: 'POST', body: { ...v, class_id: Number(v.class_id) } });
+    const body = { ...v, class_id: Number(v.class_id) };
+    const r = await api('/lesson-plans', { method: 'POST', body, offline: {
+      key: `lp:${(crypto.randomUUID && crypto.randomUUID()) || Date.now()}`,
+      meta: { label: `Lesson draft · ${v.subject || ''}` },
+    } });
+    if (r.__queued) return { message: 'Lesson plan saved offline — it will sync when you reconnect.' };
     return { message: 'Lesson plan saved as draft.' };
   });
 }
@@ -293,7 +347,7 @@ function renderShell() {
   const d = state.data, me = d.me, items = navItems();
   if (!items.some(x => x[0] === state.page)) state.page = 'dashboard';
   const unread = d.notifications.filter(n => !n.read_at).length;
-  app.innerHTML = `<header class="topbar"><div class="topbar-brand"><div class="brand-mark">E</div><div><b>${esc(d.school.name)}</b><small>ELIMUVEX Campus · ${esc(d.school.slug)}</small></div></div><div class="topbar-actions"><span class="role-pill">${esc(me.position || me.role_label || ROLE_LABELS[me.role])}</span><span class="badge blue">${unread} new</span><button class="btn small" data-action="logout">Log out</button></div></header>
+  app.innerHTML = `<header class="topbar"><div class="topbar-brand"><div class="brand-mark">E</div><div><b>${esc(d.school.name)}</b><small>ELIMUVEX Campus · ${esc(d.school.slug)}</small></div></div><div class="topbar-actions"><span class="role-pill">${esc(me.position || me.role_label || ROLE_LABELS[me.role])}</span><span class="badge blue">${unread} new</span><button class="btn small" id="queue-chip" data-action="queue-status" style="display:none" title="Offline changes pending — click to review"></button><button class="btn small" data-action="logout">Log out</button></div></header>
     <div class="shell"><aside class="sidebar">${items.map(([id,label,icon]) => `<button class="nav-button ${state.page === id || (state.page === 'assignment-detail' && id === 'assignments') || (state.page === 'group-detail' && id === 'groups') ? 'active' : ''}" data-page="${id}"><span class="nav-icon">${icon}</span>${esc(label)}</button>`).join('')}<div class="sidebar-foot"><a href="/">ELIMUVEX Vision</a><br><a href="/learnlive/" data-action="bridge-learning">ELIMUVEX Learning</a><br><button class="linklike" data-action="link-status-learning" style="background:none;border:0;padding:0;color:inherit;font:inherit;cursor:pointer;text-decoration:underline">Learning link status</button></div></aside><main class="content" id="content"></main></div>`;
   renderPage();
 }
@@ -314,6 +368,9 @@ async function load() {
     if (state.data.permissions.manage_users) { try { state.data.admissions = (await api('/admissions')).admissions; } catch { state.data.admissions = []; } }
     if (state.data.permissions.is_staff || state.data.me.role === 'student') { try { state.data.lesson_plans = (await api('/lesson-plans')).lesson_plans; } catch { state.data.lesson_plans = []; } }
     if (location.hash.slice(1)) state.page = location.hash.slice(1); renderShell();
+    updateQueueChip();
+    // Replay anything queued from a previous offline session (non-blocking).
+    if (navigator.onLine) syncOfflineQueue().catch(() => {});
   }
   catch (err) { toast(err.message, 'error'); if (!state.data) renderAuth(err.message); }
 }
@@ -827,7 +884,24 @@ async function handleAction(action, data) {
   if (action === 'send-group-message') { const box = $('#group-message'); if (!box?.value.trim()) return toast('Write a message first.','error'); await api(`/groups/${data.id}/messages`,{method:'POST',body:{body:box.value}}); await load(); return; }
   if (action === 'new-request') return openRequestForm();
   if (action === 'respond-request') { await api(`/requests/${data.id}/respond`,{method:'POST',body:{status:data.status}}); toast(`Request ${data.status}`,'success'); await load(); return; }
-  if (action === 'mark-attendance') { await api('/attendance',{method:'POST',body:{class_id:Number(data.class),student_id:Number(data.student),day:data.day,status:data.status}}); await load(); return; }
+  if (action === 'mark-attendance') {
+    const body = {class_id:Number(data.class),student_id:Number(data.student),day:data.day,status:data.status};
+    const existing = (state.data.attendance || []).find(a => Number(a.class_id) === body.class_id && Number(a.student_id) === body.student_id && a.day === body.day);
+    if (existing && existing.updated_at) body.expected_updated_at = existing.updated_at;
+    const offline = { key: `att:${body.class_id}:${body.student_id}:${body.day}`, meta: { label: `Attendance · ${body.day}` } };
+    const r = await api('/attendance', { method: 'POST', body, offline });
+    if (r.__queued) {
+      // Optimistic local view until the queue flushes.
+      if (existing) existing.status = body.status;
+      else state.data.attendance.push({ ...body, status: body.status, updated_at: '', student_name: '' });
+      renderPage();
+    } else { await load(); }
+    return;
+  }
+  if (action === 'queue-status') return openQueueModal();
+  if (action === 'queue-flush') { closeModal(); await syncOfflineQueue(); return; }
+  if (action === 'queue-retry') { offlineQ.retryFailed(data.key); updateQueueChip(); closeModal(); await syncOfflineQueue(); return; }
+  if (action === 'queue-discard') { offlineQ.discard(data.key); offlineQ.discardFailed(data.key); updateQueueChip(); closeModal(); openQueueModal(); return; }
   if (action === 'read-notification') { await api('/notifications/read',{method:'POST',body:{ids:[Number(data.id)]}}); await load(); return; }
   if (action === 'read-all-notifications') { await api('/notifications/read',{method:'POST',body:{ids:d.notifications.filter(n => !n.read_at).map(n => n.id)}}); await load(); return; }
 }

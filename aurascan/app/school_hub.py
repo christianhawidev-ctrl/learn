@@ -4634,6 +4634,17 @@ def mark_attendance(payload: dict = Body(...), user=Depends(school_user)):
         student = _user_row(c, user["school_id"], student_id)
         if student["role"] != "student" or not _enrolled(c, user["school_id"], class_id, student_id):
             raise HTTPException(400, "Choose a student enrolled in this class")
+        # Optimistic concurrency: offline queues send the updated_at they last
+        # saw; if someone changed the mark since, refuse instead of silently
+        # overwriting (conflict stays visible and recoverable on the client).
+        expected = str(payload.get("expected_updated_at") or "").strip()
+        if expected:
+            current = c.execute(
+                "SELECT updated_at FROM sh_attendance WHERE class_id=? AND student_id=? AND day=?",
+                (class_id, student_id, day),
+            ).fetchone()
+            if current and current["updated_at"] and current["updated_at"] != expected:
+                raise HTTPException(409, "This attendance mark was changed by someone else since you loaded it")
         c.execute(
             """INSERT INTO sh_attendance(school_id,class_id,student_id,day,status,marked_by,updated_at) VALUES(?,?,?,?,?,?,?)
                ON CONFLICT(class_id,student_id,day) DO UPDATE SET status=excluded.status,marked_by=excluded.marked_by,updated_at=excluded.updated_at""",

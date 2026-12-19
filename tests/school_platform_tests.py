@@ -137,6 +137,29 @@ with TestClient(core.app) as c:
     r = c.patch(f"/api/school-hub/admissions/{aid}", headers=h2, json={"status": "rejected"})
     check("other school cannot touch this applicant (404)", r.status_code == 404, str(r.status_code))
 
+    # ------------------------------------- offline conflict prevention (P10)
+    r = c.post("/api/school-hub/attendance", headers=h, json={
+        "class_id": cl, "student_id": student["id"], "day": "2026-12-18", "status": "present"})
+    check("first attendance mark succeeds", r.status_code == 200 and r.json().get("ok"), r.text[:200])
+    r = c.post("/api/school-hub/attendance", headers=h, json={
+        "class_id": cl, "student_id": student["id"], "day": "2026-12-18", "status": "absent",
+        "expected_updated_at": "2026-01-01 00:00:00"})
+    check("stale offline replay refused with 409 (conflict visible)",
+          r.status_code == 409 and "someone else" in r.json().get("detail", ""), r.text[:200])
+    # correct expectation (whatever the row now holds) must succeed
+    import sqlite3 as _sq
+    with core.db() as c2:
+        cur = c2.execute("SELECT updated_at FROM sh_attendance WHERE class_id=? AND student_id=? AND day=?",
+                         (cl, student["id"], "2026-12-18")).fetchone()
+    r = c.post("/api/school-hub/attendance", headers=h, json={
+        "class_id": cl, "student_id": student["id"], "day": "2026-12-18", "status": "late",
+        "expected_updated_at": cur["updated_at"]})
+    check("fresh expectation syncs without conflict", r.status_code == 200, r.text[:200])
+    r = c.post("/api/school-hub/attendance", headers=h, json={
+        "class_id": cl, "student_id": student["id"], "day": "2026-12-18", "status": "present"})
+    check("marks without expectation still upsert (backwards compatible)",
+          r.status_code == 200, r.text[:200])
+
     # ------------------------------------- pre-existing modules still alive
     # /terms and /announcements are create-only routes (their lists ship inside
     # /bootstrap) — a 405 on GET proves the route still exists with its method.
