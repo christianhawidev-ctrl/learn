@@ -108,6 +108,12 @@ for p in ("public/icons/icon-192.png", "public/icons/icon-512.png",
     data = (ROOT / p).read_bytes()[:8]
     check(f"PNG asset present: {p}", data.startswith(b"\x89PNG"))
 
+# --- Unified navigation (Phase 3: Vision console cross-links) --------------
+check("vision console links to Learning", 'href="/learnlive/"' in aura_html and "ELIMUVEX Learning" in aura_html)
+check("vision console links to Campus", 'href="/school-hub"' in aura_html and "ELIMUVEX Campus" in aura_html)
+check("vision sidebar Modules section", aura_html.count('href="/learnlive/"') >= 1 and aura_html.count('href="/school-hub"') >= 1 and 'Modules' in aura_html)
+check("vision CTA buttons branded", 'Open ELIMUVEX Campus' in aura_html and 'Open ELIMUVEX Learning' in aura_html)
+
 # --- Unified navigation (Phase 2) ------------------------------------------
 check("sidebar Modules: Campus link", "'/school-hub'" in layout and "ELIMUVEX Campus" in layout)
 check("sidebar Modules: Vision link", "ELIMUVEX Vision" in layout and "CONSOLE" in layout)
